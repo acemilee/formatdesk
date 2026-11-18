@@ -1,0 +1,4 @@
+% 让代码块的超长行自动折行（pandoc 默认 Highlighting 环境不折行，会冲出版心）
+% 依赖 fvextra（TeX Live 自带）。用法：-H probe/src/hdr_code_break.tex
+\usepackage{fvextra}
+\DefineVerbatimEnvironment{Highlighting}{Verbatim}{breaklines,commandchars=\\\{\}}

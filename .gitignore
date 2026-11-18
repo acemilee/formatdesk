@@ -1,0 +1,34 @@
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.venv/
+build/
+dist/
+.superpowers/
+
+# 本机配置、凭据与临时文件。
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*.pfx
+*.p12
+*.log
+*.tmp
+settings.local.json
+
+# 用户输入、转换结果和未采用的设计稿。
+/output/
+/新建文件夹/
+/docs/图标候选/
+/docs/ui-converter-prototype-v1.html
+
+# 本机验证生成的权重、wheel、下载片段与样本产物。
+*.onnx
+*.safetensors
+*.whl
+/验证/PDF转Markdown/xiaomi-assets/
+/验证/PDF转Markdown/xiaomi-evaluations/
+/验证/PDF转Markdown/run-*/
+/验证/PDF转Markdown/*-metrics.json

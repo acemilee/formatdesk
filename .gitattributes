@@ -1,0 +1,2 @@
+# Preserve the verbatim copy of the original EPUB-to-Markdown converter.
+src/epub2md.py -text
