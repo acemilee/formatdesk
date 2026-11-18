@@ -37,8 +37,8 @@ def test_r1_window_starts_one_job_and_publishes_after_worker(tmp_path, monkeypat
         assert window.table.rowCount() == 1
         assert not window.start.isEnabled()
         window.target.setCurrentIndex(window.target.findData('R1'))
-        assert not window.start.isEnabled()
-        window.findChild(QPushButton, 'outputButton').click()
+        assert window.start.isEnabled() and window.start.text() == '选择保存位置'
+        window.start.click()
         assert window.start.isEnabled()
         assert list(output.iterdir()) == []
         window.start.click()
@@ -51,6 +51,8 @@ def test_r1_window_starts_one_job_and_publishes_after_worker(tmp_path, monkeypat
         if window.active:
             window.worker.cancel()
             wait_for(lambda: not window.active)
+        if window.rows and window.rows[0].status in ("待选格式", "待转换", "待就绪"):
+            window.cancel_selected()
         window.close()
 
 
@@ -84,8 +86,9 @@ def test_drop_validates_mixed_files_and_retry_uses_new_output(tmp_path, monkeypa
         assert len(window.rows) == 1 and window.rows[0].route == "R5"
         assert ".docx" in window.notice.text() and "已在队列中" in window.notice.text()
         window.start.click()
+        wait_for(lambda: not window.batch)
         assert window.rows[0].status == "失败" and "输出目录" in window.rows[0].message
-        window.findChild(QPushButton, 'outputButton').click()
+        window.change_output_button.click()
         window.retry_button.click()
         window.start.click()
         wait_for(lambda: window.rows[0].status != "转换中")

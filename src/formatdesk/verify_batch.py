@@ -8,7 +8,6 @@ from PySide6.QtCore import QItemSelectionModel, QTimer
 from PySide6.QtWidgets import QApplication
 
 from formatdesk.resources import local_path
-from formatdesk.tasks import UNFINISHED
 
 
 def start_verification(window, manifest):
@@ -25,6 +24,7 @@ def start_verification(window, manifest):
     delay_ms = spec.get("action_delay_ms", 500)
     trigger = manifest.with_suffix(".cancel")
     action_scheduled = False
+    observed_progress = []
     app.setQuitOnLastWindowClosed(False)
 
     def finish():
@@ -32,6 +32,10 @@ def start_verification(window, manifest):
             "route": row.route, "source": str(row.source), "status": row.status, "message": row.message,
             "result": str(row.final) if row.final else None,
         } for row in window.rows]
+        if spec.get("observe_progress"):
+            manifest.with_suffix(".progress.json").write_text(
+                json.dumps(observed_progress, ensure_ascii=False, indent=2), encoding="utf-8"
+            )
         record.write_text(json.dumps(items, ensure_ascii=False, indent=2), encoding="utf-8")
         timer.stop()
         app.exit(0)
@@ -39,20 +43,28 @@ def start_verification(window, manifest):
     def act():
         if window.active:
             if action == "exit":
-                from PySide6.QtWidgets import QMessageBox
-
-                QTimer.singleShot(70, lambda: confirm_exit())
+                QTimer.singleShot(70, confirm)
                 window.close()
+            elif action == "cancel_batch":
+                QTimer.singleShot(70, confirm)
+                window.cancel_batch_button.click()
             else:
-                window.table.selectRow(window.rows.index(window.active))
-                window.cancel_selected()
+                if len(window.rows) > 1:
+                    window.table.selectRow(len(window.rows) - 1)
+                window.cancel_current_button.click()
 
-    def confirm_exit():
+    def confirm():
         from PySide6.QtWidgets import QMessageBox
 
         dialog = app.activeModalWidget()
         if isinstance(dialog, QMessageBox):
             dialog.button(QMessageBox.StandardButton.Yes).click()
+
+    def capture_progress(message, percent):
+        if window.active is not None:
+            observed_progress.append({"title": window.activity_title.text(), "stage": window.activity_stage.text(),
+                                      "has_percent": window.progress.isVisible(),
+                                      "selected": window.selected_row().source.name if window.selected_row() else None})
 
     def monitor():
         nonlocal action_scheduled
@@ -63,7 +75,7 @@ def start_verification(window, manifest):
             QTimer.singleShot(delay_ms, act)
         if window.active:
             return
-        if window.closing or all(row.status not in UNFINISHED or row.status in ("待就绪", "待选格式") for row in window.rows):
+        if window.closing or not window.batch:
             finish()
 
     def load():
@@ -96,6 +108,8 @@ def start_verification(window, manifest):
                     raise ValueError("测试截图须保存在清单所在目录")
                 QApplication.processEvents()
                 window.grab().save(str(screenshot))
+            if spec.get("observe_progress"):
+                window.worker.progressed.connect(capture_progress)
             timer.start()
             window.start.click()
         except Exception:

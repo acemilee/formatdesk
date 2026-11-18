@@ -18,17 +18,21 @@ class DropZone(QFrame):
     """
 
     files_dropped = Signal(list)
+    browse_requested = Signal()
 
     def __init__(self, parent=None):
         super().__init__(parent)
         self.setAcceptDrops(True)
+        self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
+        self.setAccessibleName("添加文件，可拖放文件")
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
         self.setFrameShape(QFrame.Shape.StyledPanel)
         self.setObjectName("DropZone")
         self.setMinimumHeight(100)
         self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
         self._hover = False
 
-        self.title = QLabel("将文件拖到这里")
+        self.title = QLabel("拖入文件，或点击选择")
         self.title.setAlignment(Qt.AlignmentFlag.AlignLeft)
         font = self.title.font()
         font.setPointSize(13)
@@ -48,6 +52,22 @@ class DropZone(QFrame):
         layout.addStretch(1)
 
         self._apply_style()
+
+    def mouseReleaseEvent(self, event):
+        if event.button() == Qt.MouseButton.LeftButton and self.rect().contains(event.position().toPoint()):
+            self.setFocus(Qt.FocusReason.MouseFocusReason)
+            self.browse_requested.emit()
+            event.accept()
+        else:
+            super().mouseReleaseEvent(event)
+
+    def keyPressEvent(self, event):
+        if event.key() in (Qt.Key.Key_Return, Qt.Key.Key_Enter, Qt.Key.Key_Space):
+            if not event.isAutoRepeat():
+                self.browse_requested.emit()
+            event.accept()
+        else:
+            super().keyPressEvent(event)
 
     # ---------- Drag & drop ----------
 
@@ -93,5 +113,5 @@ class DropZone(QFrame):
             bg = "#f3f4f4"
         self.setStyleSheet(
             f"#DropZone {{ border: 2px dashed {border}; "
-            f"background: {bg}; }}"
+            f"background: {bg}; }} #DropZone:focus {{ border: 2px solid #4c5256; }}"
         )

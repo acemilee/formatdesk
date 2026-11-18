@@ -1,4 +1,5 @@
 import http.server
+import json
 import os
 import subprocess
 import threading
@@ -236,7 +237,8 @@ def test_packaged_job_cancels_real_conversion_without_leaking_processes(tmp_path
             "output": str(output), "action": "exit" if exit_mode else "cancel",
             "action_delay_ms": 500 if exit_mode else 50, "wait_for_process": True,
             "wait_for_stage": "识别第 " if exit_mode else "",
-            "files": [job, {"source": str(keep), "route": "R1"}],
+            "files": [job, {"source": str(keep), "route": "R1"}, {"source": str(FIXTURES / "word-small.docx")},
+                      {"source": str(FIXTURES / "basic.epub")}],
         }
         seen = set()
         rows, pids = launch(Path(EXE), spec, tmp_path, timeout=45, capture_processes=seen, cancel_on=expected_process)
@@ -248,6 +250,39 @@ def test_packaged_job_cancels_real_conversion_without_leaking_processes(tmp_path
             assert rows[1]["status"] == "排队中" and rows[1]["result"] is None
         else:
             assert rows[1]["status"] == "完成，有警告" and Path(rows[1]["result"]).is_file()
+            assert rows[2]["status"] == "已完成" and Path(rows[2]["result"]).is_file()
+        assert rows[3]["status"] == "待选格式" and rows[3]["result"] is None
     finally:
         observer.terminate()
         observer.wait(timeout=4)
+
+
+
+def test_packaged_cancel_batch_keeps_published_output_and_never_starts_next(tmp_path):
+    out = tmp_path / "out"
+    out.mkdir()
+    source = Path(r"E:\pdfconvert\testbook\epub\测试驱动开发入门、实战与进阶.epub")
+    original = fingerprint(source)
+    rows, _ = launch(Path(EXE), {
+        "output": str(out), "action": "cancel_batch", "action_delay_ms": 50, "wait_for_process": True,
+        "files": [{"source": str(FIXTURES / "word-small.docx")}, {"source": str(source), "route": "R3"},
+                  {"source": str(FIXTURES / "pdf-small.pdf")}, {"source": str(FIXTURES / "basic.epub")}],
+    }, tmp_path, timeout=45, cancel_on="msedge.exe")
+    assert [row["status"] for row in rows] == ["已完成", "已取消", "已取消", "待选格式"]
+    assert all(row["result"] is None for row in rows[1:]) and fingerprint(source) == original
+    assert Path(rows[0]["result"]).is_file() and [item.name for item in out.iterdir()] == ["word-small"]
+
+
+def test_packaged_batch_progress_uses_pdf_pages_and_epub_stages(tmp_path):
+    out = tmp_path / "out"
+    out.mkdir()
+    rows, _ = launch(Path(EXE), {
+        "output": str(out), "observe_progress": True,
+        "files": [{"source": str(FIXTURES / "pdf-small.pdf")}, {"source": str(FIXTURES / "basic.epub"), "route": "R3"}],
+    }, tmp_path, timeout=240)
+    assert all(Path(row["result"]).is_file() for row in rows)
+    progress = json.loads((tmp_path / "batch.progress.json").read_text(encoding="utf-8"))
+    assert any("第 1/2 项 · pdf-small.pdf" in event["title"] and event["selected"] == "basic.epub"
+               and "第 4 / 4 页" in event["stage"] and event["has_percent"] for event in progress)
+    assert any("第 2/2 项 · basic.epub" in event["title"] and event["stage"] == "生成页面与目录"
+               and not event["has_percent"] for event in progress)

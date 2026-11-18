@@ -1,13 +1,12 @@
 """Queue-first desktop window."""
 
-import os
 import shutil
 from pathlib import Path
 
 from PySide6.QtCore import QSize, Qt, QTimer
 from PySide6.QtWidgets import (
     QAbstractItemView, QCheckBox, QDialog, QDialogButtonBox, QFileDialog, QFormLayout, QFrame, QHeaderView, QHBoxLayout, QLabel, QLineEdit,
-    QMainWindow, QMessageBox, QProgressBar, QPushButton, QTableWidget,
+    QMainWindow, QMessageBox, QProgressBar, QPushButton, QScrollArea, QSizePolicy, QTableWidget,
     QTableWidgetItem, QVBoxLayout, QWidget, QComboBox,
 )
 
@@ -17,8 +16,13 @@ from formatdesk.process import WorkerProcess
 from formatdesk.resources import local_path
 from formatdesk.tasks import JobError, JobRequest, Queue, ROUTE_NAMES, ResolvedTools, UNFINISHED, make_stage, publish_result
 from formatdesk.ui.drop_zone import DropZone
-from formatdesk.ui.shell import open_directory
+from formatdesk.ui.shell import open_directory, open_file
 from formatdesk.ui.style import STYLE, icon
+
+
+TOOL_FIELDS = {
+    "pandoc_path": "Pandoc", "xelatex_path": "XeLaTeX", "edge_path": "Microsoft Edge", "ocr_model_dir": "OCR 模型目录",
+}
 
 
 def label(text, role=None):
@@ -72,7 +76,7 @@ class MainWindow(QMainWindow):
         top.addStretch()
         top.addWidget(label("本地工作区", "muted"))
         tool_button = button("工具设置", "toolsButton")
-        tool_button.clicked.connect(self.edit_tools)
+        tool_button.clicked.connect(lambda: self.edit_tools())
         top.addWidget(tool_button)
         layout.addLayout(top)
 
@@ -84,6 +88,7 @@ class MainWindow(QMainWindow):
         body.addLayout(left, 1)
         drop = DropZone()
         drop.files_dropped.connect(self.add_paths)
+        drop.browse_requested.connect(self.choose_files)
         left.addWidget(drop)
         queue_header = QHBoxLayout()
         queue_header.addWidget(label("任务队列", "section"))
@@ -107,12 +112,34 @@ class MainWindow(QMainWindow):
         self.table.horizontalHeader().setDefaultAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
         self.table.horizontalHeader().setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
         self.table.setColumnWidth(1, 144)
-        self.table.setColumnWidth(2, 112)
+        self.table.horizontalHeader().setSectionResizeMode(2, QHeaderView.ResizeMode.ResizeToContents)
         self.table.itemSelectionChanged.connect(self.show_selection)
         left.addWidget(self.table, 1)
-        self.notice = label("添加文件后选择目标格式", "muted")
+        self.activity_title = label("", "section")
+        self.activity_stage = label("", "muted")
+        for activity in (self.activity_title, self.activity_stage):
+            activity.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+            left.addWidget(activity)
+        self.progress = QProgressBar()
+        self.progress.setAccessibleName("当前转换进度")
+        left.addWidget(self.progress)
+        batch_actions = QHBoxLayout()
+        batch_actions.setSpacing(8)
+        self.cancel_current_button = button("取消当前转换", "cancelCurrentButton")
+        self.cancel_current_button.clicked.connect(self.cancel_current)
+        batch_actions.addWidget(self.cancel_current_button)
+        self.cancel_batch_button = button("取消本批次", "cancelBatchButton")
+        self.cancel_batch_button.clicked.connect(self.cancel_batch)
+        batch_actions.addWidget(self.cancel_batch_button)
+        batch_actions.addStretch()
+        left.addLayout(batch_actions)
+        self.notice = label("添加要转换的文档", "muted")
         self.notice.setWordWrap(True)
         left.addWidget(self.notice)
+        self.batch_summary = label("", "muted")
+        self.batch_summary.setWordWrap(True)
+        self.batch_summary.hide()
+        left.addWidget(self.batch_summary)
 
         panel = QWidget()
         panel.setFixedWidth(280)
@@ -121,47 +148,75 @@ class MainWindow(QMainWindow):
         right.setSpacing(12)
         body.addWidget(panel)
         right.addWidget(label("所选任务", "section"))
+        task_scroll = QScrollArea()
+        task_scroll.setObjectName("taskDetails")
+        task_scroll.setFrameShape(QFrame.Shape.NoFrame)
+        task_scroll.setWidgetResizable(True)
+        task_scroll.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        task_panel = QWidget()
+        task_panel.setObjectName("desk")
+        detail = QVBoxLayout(task_panel)
+        detail.setContentsMargins(0, 0, 0, 0)
+        detail.setSpacing(8)
+        task_scroll.setWidget(task_panel)
+        right.addWidget(task_scroll, 1)
         self.filename = label("尚未选择文件")
         self.filename.setWordWrap(True)
-        right.addWidget(self.filename)
-        self.format_label = label("输出格式", "muted")
-        right.addWidget(self.format_label)
+        detail.addWidget(self.filename)
+        self.format_label = label("输出格式：Markdown 或 PDF", "muted")
+        detail.addWidget(self.format_label)
         self.target = QComboBox()
         self.target.setObjectName("targetCombo")
-        self.target.addItem("请选择格式", "")
+        self.target.setAccessibleName("EPUB 输出格式")
+        self.target.addItem("请选择输出格式", "")
         self.target.addItem("Markdown", "R1")
         self.target.addItem("PDF", "R3")
         self.target.currentIndexChanged.connect(self.change_target)
-        right.addWidget(self.target)
+        detail.addWidget(self.target)
         self.page_size = QComboBox()
         self.page_size.setObjectName("pageSizeCombo")
         self.page_size.addItem("自动（按封面比例）", "auto")
         self.page_size.addItem("A4", "a4")
         self.page_size.currentIndexChanged.connect(self.change_options)
-        right.addWidget(self.page_size)
+        detail.addWidget(self.page_size)
         self.toc = QCheckBox("生成目录")
         self.toc.setObjectName("tocCheck")
         self.toc.toggled.connect(self.change_options)
-        right.addWidget(self.toc)
+        detail.addWidget(self.toc)
         self.info = label("", "muted")
         self.info.setWordWrap(True)
-        right.addWidget(self.info)
-        self.progress = QProgressBar()
-        self.progress.hide()
-        right.addWidget(self.progress)
+        detail.addWidget(self.info)
+        self.tool_actions = {}
+        for key, name in TOOL_FIELDS.items():
+            action = button(f"设置 {name}", f"set_{key}")
+            action.clicked.connect(lambda checked=False, field=key: self.edit_tools(field))
+            self.tool_actions[key] = action
+            detail.addWidget(action)
+        self.change_output_button = button("更改保存位置", "changeOutputButton", "folder")
+        self.change_output_button.clicked.connect(self.choose_output)
+        detail.addWidget(self.change_output_button)
+        self.result_name = label("")
+        self.result_name.setWordWrap(True)
+        detail.addWidget(self.result_name)
+        result_actions = QHBoxLayout()
+        result_actions.setSpacing(8)
+        self.open_result = button("打开结果", "openResult", "open")
+        self.open_result.clicked.connect(self.open_selected_result)
+        result_actions.addWidget(self.open_result)
+        self.open_folder = button("打开所在文件夹", "openFolder", "folder")
+        self.open_folder.clicked.connect(self.open_selected_folder)
+        result_actions.addWidget(self.open_folder)
+        detail.addLayout(result_actions)
         actions = QHBoxLayout()
         actions.setSpacing(8)
-        self.open_result = button("打开结果目录", "openResult", "open")
-        self.open_result.clicked.connect(self.open_selected_result)
-        actions.addWidget(self.open_result)
-        self.cancel_button = button("取消任务", "cancelButton")
+        self.cancel_button = button("取消所选任务", "cancelButton")
         self.cancel_button.clicked.connect(self.cancel_selected)
         actions.addWidget(self.cancel_button)
         self.retry_button = button("重试", "retryButton")
         self.retry_button.clicked.connect(self.retry_selected)
         actions.addWidget(self.retry_button)
-        right.addLayout(actions)
-        right.addStretch()
+        detail.addLayout(actions)
+        detail.addStretch()
         line = QFrame()
         line.setFrameShape(QFrame.Shape.HLine)
         line.setObjectName("rules")
@@ -178,9 +233,17 @@ class MainWindow(QMainWindow):
         out.clicked.connect(self.choose_output)
         right.addWidget(out)
         self.start = button("开始转换", "startButton", "start")
-        self.start.clicked.connect(self.start_conversion)
+        self.start.clicked.connect(self.take_primary_action)
         right.addWidget(self.start)
+        focus_order = [self.start, drop, add, self.table, self.target, self.page_size, self.toc,
+                       *self.tool_actions.values(), self.change_output_button, self.open_result, self.open_folder,
+                       self.cancel_button, self.retry_button, self.cancel_current_button, self.cancel_batch_button,
+                       self.path_text, out, tool_button]
+        for current, following in zip(focus_order, focus_order[1:]):
+            self.setTabOrder(current, following)
         self.show_selection()
+        self.show_activity()
+        self.start.setFocus()
 
     def selected_row(self):
         row = self.table.currentRow()
@@ -194,6 +257,8 @@ class MainWindow(QMainWindow):
         self.add_paths(paths)
 
     def add_paths(self, paths):
+        if not paths:
+            return
         first = len(self.rows)
         notes = []
         for raw in paths:
@@ -207,10 +272,14 @@ class MainWindow(QMainWindow):
                     self.check_ready(self.rows[-1])
             except JobError as exc:
                 notes.append(f"{Path(raw).name}：{exc}")
-        self.notice.setText("\n".join(notes) if notes else "请在右侧确认输出格式")
+        self.notice.setText("\n".join(notes))
         self.refresh()
         if len(self.rows) > first:
             self.table.selectRow(first)
+            if self.rows[first].status == "待选格式":
+                self.target.setFocus()
+            elif not self.batch and self.start.isEnabled():
+                self.start.setFocus()
 
     def choose_output(self):
         path = QFileDialog.getExistingDirectory(self, "选择输出目录", self.output)
@@ -221,9 +290,12 @@ class MainWindow(QMainWindow):
                 self.notice.setText(str(exc))
                 return
             self.show_output_path()
+            self.notice.clear()
             self.config["output_dir"] = self.output
             settings.save(self.config)
             self.show_selection()
+            if self.start.isEnabled():
+                self.start.setFocus()
 
     def show_output_path(self):
         self.path_text.setText(self.output)
@@ -252,7 +324,12 @@ class MainWindow(QMainWindow):
         self.table.blockSignals(True)
         self.table.setRowCount(len(self.rows))
         for index, row in enumerate(self.rows):
-            values = [row.source.name, ROUTE_NAMES.get(row.route, "待选格式"), row.status]
+            status = row.status
+            if status == "待选格式":
+                status = "请选择输出格式"
+            elif status == "待就绪":
+                status = "缺少 " + "、".join(TOOL_FIELDS[key] for key in self.missing_tools(row))
+            values = [row.source.name, ROUTE_NAMES.get(row.route, ""), status]
             for col, value in enumerate(values):
                 item = QTableWidgetItem(value)
                 item.setToolTip(str(row.source) if col == 0 else value)
@@ -269,6 +346,7 @@ class MainWindow(QMainWindow):
         self.table.blockSignals(False)
         self.count.setText(f"{len(self.rows)} 项")
         self.show_selection()
+        self.show_activity()
 
     def show_selection(self):
         row = self.selected_row()
@@ -292,28 +370,77 @@ class MainWindow(QMainWindow):
         self.toc.setVisible(bool(row and row.route == "R2"))
         self.page_size.setEnabled(editable)
         self.toc.setEnabled(editable)
-        self.info.setText(row.message if row else "")
-        self.open_result.setVisible(bool(row and row.final))
-        self.open_result.setEnabled(bool(row and row.final))
-        self.cancel_button.setVisible(bool(row and row.status in UNFINISHED))
-        self.cancel_button.setEnabled(bool(row and row.status != "正在取消"))
+        info = row.message if row else ""
+        missing = self.missing_tools(row) if row and row.status == "待就绪" else []
+        if row and row.status == "失败":
+            if row.error_kind == "dependency":
+                if row.route == "R4" and row.error_page is not None:
+                    missing = ["ocr_model_dir"]
+                elif row.route in ("R3", "R5"):
+                    missing = ["edge_path" if row.route == "R3" else "pandoc_path"]
+                else:
+                    info += "\n请在工具设置中核对缺少的程序，再重试。"
+            elif row.error_kind in ("input", "unsupported", "ocr", "pdf_page"):
+                info += "\n请检查源文件后再重试。"
+        self.info.setText(info)
+        self.info.setToolTip(info)
+        self.change_output_button.setVisible(bool(row and row.status == "失败" and row.error_kind == "output_directory"))
+        for key, action in self.tool_actions.items():
+            action.setVisible(key in missing)
+        has_result = bool(row and row.final)
+        self.result_name.setText(str(row.final_relative) if has_result else "")
+        self.result_name.setToolTip(str(row.final) if has_result else "")
+        self.result_name.setVisible(has_result)
+        self.open_result.setVisible(has_result)
+        self.open_folder.setVisible(has_result)
+        self.cancel_button.setVisible(bool(row and row.status in ("待选格式", "待就绪", "待转换", "排队中")))
         self.retry_button.setVisible(bool(row and row.status in ("失败", "已取消")))
-        self.progress.setVisible(bool(row is not None and row is self.active and row.percent is not None))
-        if row and row.percent is not None:
-            self.progress.setValue(row.percent)
-        self.start.setEnabled(bool(self.output and not self.active and any(r.status == "待转换" for r in self.rows)))
+        self.retry_button.setEnabled(not self.batch)
+        ready = len(self.ready_rows())
+        if self.batch:
+            text, glyph, enabled = "转换中", "start", False
+        elif not self.rows:
+            text, glyph, enabled = "添加文件", "add", True
+        elif not ready:
+            text, glyph, enabled = "没有可转换的任务", "start", False
+        elif not self.output:
+            text, glyph, enabled = "选择保存位置", "folder", True
+        else:
+            text, glyph, enabled = f"开始转换（{ready} 项）", "start", True
+        if self.start.text() != text:
+            self.start.setText(text)
+            self.start.setIcon(icon(glyph, enabled))
+        self.start.setEnabled(enabled)
+
+    def ready_rows(self):
+        return [row for row in self.rows if row.status == "待转换"]
+
+    def take_primary_action(self):
+        if self.batch:
+            return
+        if not self.rows:
+            self.choose_files()
+        elif self.ready_rows():
+            if self.output:
+                self.start_conversion()
+            else:
+                self.choose_output()
+
+    def missing_tools(self, row):
+        missing = []
+        if row.route in ("R2", "R5") and not self.tools.pandoc:
+            missing.append("pandoc_path")
+        if row.route == "R2" and not self.tools.xelatex:
+            missing.append("xelatex_path")
+        if row.route == "R3" and not self.tools.edge:
+            missing.append("edge_path")
+        return missing
 
     def check_ready(self, row):
         if row.route and row.status in ("待转换", "待就绪"):
-            missing = []
-            if row.route in ("R2", "R5") and not self.tools.pandoc:
-                missing.append("Pandoc")
-            if row.route == "R2" and not self.tools.xelatex:
-                missing.append("XeLaTeX")
-            if row.route == "R3" and not self.tools.edge:
-                missing.append("Microsoft Edge")
+            missing = self.missing_tools(row)
             row.status = "待就绪" if missing else "待转换"
-            row.message = "缺少 " + "、".join(missing) + "。请打开工具设置。" if missing else ""
+            row.message = "缺少 " + "、".join(TOOL_FIELDS[key] for key in missing) + "。请设置对应程序。" if missing else ""
 
     def resolve_tools(self):
         from md2pdf.core import _find_program, _pandoc_candidates, _xelatex_candidates
@@ -338,7 +465,7 @@ class MainWindow(QMainWindow):
             model_dir = default_model_dir()
         return ResolvedTools(pandoc=pandoc, xelatex=xelatex, edge=edge, ocr_model_dir=model_dir)
 
-    def edit_tools(self):
+    def edit_tools(self, focus_field=None):
         dialog = QDialog(self)
         dialog.setWindowTitle("工具设置")
         dialog.resize(656, 256)
@@ -363,6 +490,8 @@ class MainWindow(QMainWindow):
         buttons.accepted.connect(dialog.accept)
         buttons.rejected.connect(dialog.reject)
         form.addRow(buttons)
+        if focus_field:
+            fields[focus_field].setFocus()
         if dialog.exec() == QDialog.DialogCode.Accepted:
             self.config.update({key: field.text().strip() for key, field in fields.items()})
             settings.save(self.config)
@@ -372,6 +501,8 @@ class MainWindow(QMainWindow):
             self.refresh()
 
     def retry_selected(self):
+        if self.batch:
+            return
         row = self.selected_row()
         if row and row.status in ("失败", "已取消"):
             if self.queue.set_route(row, row.route):
@@ -382,28 +513,53 @@ class MainWindow(QMainWindow):
 
     def cancel_selected(self):
         row = self.selected_row()
-        if row is None:
-            return
-        if row is self.active:
+        if row and row.status in ("待选格式", "待就绪", "待转换", "排队中"):
+            row.status = "已取消"
+            row.message = "未开始转换"
+            self.refresh()
+
+    def cancel_current(self):
+        row = self.active
+        if row and row.status == "转换中":
             row.status = "正在取消"
             row.message = "正在等待工作进程退出"
             self.worker.cancel()
-        elif row.status in UNFINISHED:
-            row.status = "已取消"
-            row.message = "未开始转换"
+            self.refresh()
+
+    def cancel_batch(self):
+        batch = self.batch
+        if not batch:
+            return
+        answer = QMessageBox.question(self, "取消本批次", "停止当前转换，并取消本批次尚未开始的任务？")
+        if answer != QMessageBox.StandardButton.Yes or self.batch is not batch:
+            return
+        for row in batch:
+            if row.status == "排队中":
+                row.status = "已取消"
+                row.message = "未开始转换"
+        self.cancel_current()
         self.refresh()
 
     def open_selected_result(self):
         row = self.selected_row()
-        if row and row.final and not open_directory(str(row.final.parent)):
-            self.notice.setText("找不到结果目录")
+        if row and row.final:
+            self.notice.setText("" if open_file(str(row.final)) else "无法打开结果文件。请检查文件是否还在。")
+
+    def open_selected_folder(self):
+        row = self.selected_row()
+        if row and row.final:
+            self.notice.setText("" if open_directory(str(row.final.parent)) else "无法打开结果所在文件夹。")
 
     def start_conversion(self):
-        if self.active:
+        if self.batch or not self.output:
             return
         for row in self.rows:
             self.check_ready(row)
-        self.batch = [row for row in self.rows if row.status == "待转换"]
+        self.batch = self.ready_rows()
+        if not self.batch:
+            self.refresh()
+            return
+        self.batch_summary.hide()
         self.batch_output = self.output
         self.batch_tools = self.tools
         for row in self.batch:
@@ -416,11 +572,24 @@ class MainWindow(QMainWindow):
             return
         row = next((r for r in self.batch if r.status == "排队中"), None)
         if row is None:
+            if self.batch:
+                states = [item.status for item in self.batch]
+                warnings = states.count("完成，有警告")
+                pending = sum(item.status in ("待转换", "待就绪", "待选格式") for item in self.rows)
+                self.batch_summary.setText(
+                    f"本批次：成功 {states.count('已完成') + warnings}（{warnings} 项有警告） · "
+                    f"失败 {states.count('失败')} · 取消 {states.count('已取消')} · 待处理 {pending}"
+                )
+                self.batch = []
+                self.batch_summary.show()
             self.refresh()
             return
         self.active = row
         try:
-            self.output_for_job = local_path(Path(self.batch_output))
+            try:
+                self.output_for_job = local_path(Path(self.batch_output))
+            except JobError as exc:
+                raise JobError(str(exc), "output_directory") from exc
             self.stage = make_stage(self.output_for_job)
             row.status = "转换中"
             row.message = "正在启动工作进程"
@@ -429,10 +598,34 @@ class MainWindow(QMainWindow):
         except Exception as exc:
             self.on_stopped(None, exc, False)
 
+    def show_activity(self):
+        row = self.active
+        self.cancel_current_button.setVisible(bool(self.batch))
+        self.cancel_current_button.setEnabled(bool(row and row.status == "转换中"))
+        self.cancel_batch_button.setVisible(bool(self.batch))
+        self.cancel_batch_button.setEnabled(bool(self.batch and (self.cancel_current_button.isEnabled() or
+                                                                  any(item.status == "排队中" for item in self.batch))))
+        self.activity_title.setVisible(row is not None)
+        self.activity_stage.setVisible(row is not None)
+        self.progress.setVisible(bool(row and row.status == "转换中" and row.percent is not None))
+        if row:
+            title = f"正在转换第 {self.batch.index(row) + 1}/{len(self.batch)} 项 · {row.source.name}"
+            stage = row.message if row.status in ("转换中", "正在取消") else "正在收尾"
+            for widget, text in ((self.activity_title, title), (self.activity_stage, stage)):
+                widget.setText(widget.fontMetrics().elidedText(text, Qt.TextElideMode.ElideRight, widget.width()))
+                widget.setToolTip(text)
+            if row.percent is not None:
+                self.progress.setValue(row.percent)
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        self.show_activity()
+
     def on_progress(self, message, percent):
         if self.active and self.active.status == "转换中":
             self.active.message = message
             self.active.percent = percent
+            self.show_activity()
         if self.selected_row() is self.active:
             self.show_selection()
 
@@ -444,13 +637,18 @@ class MainWindow(QMainWindow):
         elif error is None:
             try:
                 row.final = publish_result(self.output_for_job, self.stage, row.source.stem, result)
+                row.final_relative = row.final.relative_to(self.output_for_job)
                 row.status = "完成，有警告" if result.warnings else "已完成"
-                row.message = "\n".join(result.warnings) or row.final.name
+                row.message = "\n".join(result.warnings)
             except JobError as exc:
                 error = exc
         if error:
             row.status = "失败"
             row.message = str(error)
+            if isinstance(error, JobError):
+                row.error_kind = error.kind
+                row.error_page = error.page
+        self.show_activity()
         self.clean_stage(row)
 
     def clean_stage(self, row, attempts=10):
@@ -470,7 +668,6 @@ class MainWindow(QMainWindow):
         self.stage = None
         self.active = None
         row.percent = None
-        self.progress.hide()
         self.refresh()
         QTimer.singleShot(0, self.start_next)
 

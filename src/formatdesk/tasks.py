@@ -61,7 +61,10 @@ class Row:
     toc: bool = False
     page_size: str = "auto"
     final: Path | None = None
+    final_relative: Path | None = None
     percent: int | None = None
+    error_kind: str = ""
+    error_page: int | None = None
 
 
 class Queue:
@@ -96,6 +99,8 @@ class Queue:
         row.status = "待转换" if route else "待选格式"
         row.message = "" if route else "选择此 EPUB 的输出格式"
         row.percent = None
+        row.error_kind = ""
+        row.error_page = None
         return True
 
 
@@ -106,7 +111,7 @@ def make_stage(output: Path) -> Path:
         (stage / "work").mkdir()
         (stage / "result").mkdir()
     except OSError as exc:
-        raise JobError(f"无法在输出目录写入。请更换目录。{exc}", "output") from exc
+        raise JobError(f"无法在输出目录写入。请更换目录。{exc}", "output_directory") from exc
     return stage
 
 
@@ -155,5 +160,5 @@ def publish_result(output: Path, stage: Path, stem: str, result: JobResult) -> P
             except FileExistsError:
                 pass
             except OSError as exc:
-                raise JobError(f"无法保存结果。请检查输出目录。{exc}", "output") from exc
+                raise JobError(f"无法保存结果。请检查输出目录。{exc}", "output_directory") from exc
         index += 1
