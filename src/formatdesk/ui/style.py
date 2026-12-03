@@ -28,6 +28,8 @@ QHeaderView::section { background: #e9eaea; color: #242829; padding: 8px;
                        border: none; border-bottom: 1px solid #c8caca; font-weight: 600; }
 QLineEdit, QComboBox { background: #fff; color: #191a1b; border: 1px solid #bfc2c3;
                        border-radius: 0px; min-height: 32px; padding: 0px 8px; }
+QComboBox QAbstractItemView { background: #fff; color: #191a1b; border: 1px solid #bfc2c3;
+                              selection-background-color: #dce3e4; selection-color: #131718; }
 QLineEdit#outputPath { background: transparent; color: #53595b; }
 QProgressBar { border: 1px solid #b7bcbc; border-radius: 0px; background: #f3f4f4;
                 color: #191a1b; min-height: 16px; text-align: center; }

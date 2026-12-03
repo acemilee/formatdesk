@@ -87,7 +87,10 @@ def start_verification(window, manifest):
                 window.tools = window.resolve_tools()
             for item in spec["files"]:
                 before = len(window.rows)
-                window.add_paths([item["source"]])
+                if item.get("formula_edition"):
+                    window.add_edition(Path(item["source"]))
+                else:
+                    window.add_paths([item["source"]])
                 if len(window.rows) == before:
                     raise ValueError(window.notice.text())
                 row = window.rows[-1]
@@ -102,6 +105,8 @@ def start_verification(window, manifest):
                     row.toc = True
                 if item.get("page_size"):
                     row.page_size = item["page_size"]
+                if item.get("formula_images"):
+                    window.formula_images.setChecked(True)
             if spec.get("screenshot"):
                 screenshot = Path(spec["screenshot"]).resolve()
                 if screenshot.parent != manifest.parent:

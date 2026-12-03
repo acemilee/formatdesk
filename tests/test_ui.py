@@ -4,7 +4,7 @@ import time
 from pathlib import Path
 
 import pytest
-from PySide6.QtCore import QItemSelectionModel, QMimeData, QPointF, Qt, QTimer, QUrl
+from PySide6.QtCore import QItemSelectionModel, QMimeData, QPoint, QPointF, Qt, QTimer, QUrl
 from PySide6.QtGui import QDropEvent
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication, QDialog, QFileDialog, QLineEdit, QMessageBox, QPushButton
@@ -95,6 +95,73 @@ def test_first_run_epub_choices_and_fixed_routes(window, tmp_path):
     window.add_paths([FIXTURES / "basic.epub"])
     window.target.setCurrentIndex(window.target.findData("R1"))
     assert window.table.item(5, 2).text() == "请选择输出格式"
+
+
+@pytest.mark.parametrize("scheme", [Qt.ColorScheme.Dark, Qt.ColorScheme.Light])
+def test_epub_popup_is_readable_and_selectable_after_drop(window, app, scheme):
+    hints = app.styleHints()
+    original = hints.colorScheme()
+    hints.setColorScheme(scheme)
+    try:
+        mime = QMimeData()
+        mime.setUrls([QUrl.fromLocalFile(str(FIXTURES / "basic.epub"))])
+        event = QDropEvent(QPointF(8, 8), Qt.DropAction.CopyAction, mime,
+                           Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier)
+        window.findChild(DropZone).dropEvent(event)
+        assert event.isAccepted() and not window.start.isEnabled()
+        combo = window.target
+        view = combo.view()
+        viewport = view.viewport()
+        arrow = QPoint(combo.width() - 12, combo.height() // 2)
+
+        def open_popup():
+            QTest.mouseClick(combo, Qt.MouseButton.LeftButton, pos=arrow)
+            assert view.isVisible()
+
+        open_popup()
+        image = viewport.grab().toImage()
+        scale = image.devicePixelRatio()
+        for row, option in ((1, "Markdown"), (2, "PDF")):
+            bounds = view.visualRect(view.model().index(row, 0))
+            y = round(bounds.center().y() * scale)
+            background = image.pixelColor(image.width() // 2, y)
+            assert min(background.red(), background.green(), background.blue()) >= 230, (
+                f"{scheme.name} {option}: unreadable option background {background.name()}"
+            )
+            assert any(image.pixelColor(x, py).value() < 100
+                       for x in range(round(4 * scale), round(96 * scale))
+                       for py in range(round((bounds.top() + 4) * scale), round((bounds.bottom() - 3) * scale))), (
+                f"{scheme.name} {option}: dark text did not render"
+            )
+        for row, route in ((1, "EPUB → Markdown"), (2, "EPUB → PDF")):
+            if row == 2:
+                open_popup()
+            point = view.visualRect(view.model().index(row, 0)).center()
+            QTest.mouseClick(viewport, Qt.MouseButton.LeftButton, pos=point)
+            assert not view.isVisible()
+            assert window.table.item(0, 1).text() == route
+            assert window.start.isEnabled() and window.start.text() == "选择保存位置"
+            assert window.page_size.isVisible() == (row == 2)
+        QTest.mousePress(combo, Qt.MouseButton.LeftButton, pos=arrow)
+        QTest.mouseRelease(combo, Qt.MouseButton.LeftButton, pos=QPoint(-6, arrow.y()))
+        assert not view.isVisible() and window.table.item(0, 1).text() == "EPUB → PDF"
+        combo.setFocus()
+        QTest.keyClick(combo, Qt.Key.Key_Down, Qt.KeyboardModifier.AltModifier)
+        assert view.isVisible()
+        QTest.keyClick(view, Qt.Key.Key_Home)
+        QTest.keyClick(view, Qt.Key.Key_Down)
+        QTest.keyClick(view, Qt.Key.Key_Escape)
+        assert not view.isVisible() and window.table.item(0, 1).text() == "EPUB → PDF"
+        QTest.keyClick(combo, Qt.Key.Key_Down, Qt.KeyboardModifier.AltModifier)
+        assert view.isVisible()
+        QTest.keyClick(view, Qt.Key.Key_Home)
+        QTest.keyClick(view, Qt.Key.Key_Down)
+        QTest.keyClick(view, Qt.Key.Key_Return)
+        assert not view.isVisible() and window.table.item(0, 1).text() == "EPUB → Markdown"
+        assert window.page_size.isHidden()
+    finally:
+        window.target.hidePopup()
+        hints.setColorScheme(original)
 
 
 def test_readiness_reasons_and_contextual_tools(window, tmp_path, monkeypatch):

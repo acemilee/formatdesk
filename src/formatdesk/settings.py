@@ -16,6 +16,8 @@ DEFAULTS: dict = {
     "xelatex_path": "",
     "edge_path": "",
     "ocr_model_dir": "",
+    "paddle_python": "",
+    "formula_models": "",
 }
 
 

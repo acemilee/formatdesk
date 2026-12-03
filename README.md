@@ -1,0 +1,55 @@
+# FormatDesk 文档转换台
+
+Windows 桌面文档转换工具，统一处理五条路线：
+
+- Markdown / Word → PDF（Pandoc，PDF 输出需 XeLaTeX + ctex）
+- EPUB → PDF（系统 Microsoft Edge）
+- EPUB → Markdown
+- PDF → Markdown（文字层优先，扫描页走 RapidOCR）
+- 扫描 PDF → 含图版 Markdown → 可选 LaTeX 公式版
+
+## 当前版本
+
+`v0.1.2` 是公式图片替换候选版：扫描 PDF 先输出“正文 + 原位公式图片”，再从应用内把公式图片换成 LaTeX。整书验收为 33 页 51 式，端到端正确 16 条（31.4%），未达到项目建议的 95% 端到端门槛，因此这是**候选版，不是质量通过版**。
+
+详细状态、已知限制和下一轮计划见 [docs/HANDOFF.md](docs/HANDOFF.md)、[docs/验收记录.md](docs/验收记录.md) 和 [docs/v0.1.2-公式逐式验收.md](docs/v0.1.2-公式逐式验收.md)。
+
+本仓库只包含源码、测试和工程文档；**不包含**模型权重、构建产物、样书 PDF 和转换输出。
+
+## 从源码运行
+
+需要 Python 3.13（项目在本机以 3.13 验证）及 `PySide6`、`PyMuPDF`、`rapidocr`、`onnxruntime` 等运行依赖。
+
+```powershell
+$env:PYTHONPATH = (Resolve-Path src).Path
+python -m formatdesk.main
+```
+
+按路线还需要本机外部工具：
+
+- Markdown / Word → PDF：Pandoc；PDF 输出另需 XeLaTeX（ctex）
+- EPUB → PDF：系统 Microsoft Edge
+- 扫描 PDF 公式增强：本机 Paddle CPU 环境 + 可选 PP-DocLayout-S / PP-FormulaNet_plus-M 权重；权重不随仓库提供
+
+## 测试
+
+复验入口、环境变量和整书命令见 [docs/HANDOFF.md](docs/HANDOFF.md#复验入口)。常用命令：
+
+```powershell
+$env:PYTHONPATH = (Resolve-Path src).Path
+python -m pytest -q tests
+```
+
+## 构建
+
+在项目根执行：
+
+```powershell
+pyinstaller packaging/formatdesk.spec
+```
+
+构建需要本机已安装 PyInstaller、PySide6、RapidOCR 及其模型文件。构建产物位于 `build/`，已被 `.gitignore` 排除。
+
+## 许可
+
+本项目以 AGPL-3.0 发布，见 [packaging/LICENSE](packaging/LICENSE)。复用组件的许可见 [packaging/THIRD_PARTY_NOTICES.md](packaging/THIRD_PARTY_NOTICES.md)。

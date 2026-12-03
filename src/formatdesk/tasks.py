@@ -7,13 +7,14 @@ from tempfile import mkdtemp
 from typing import Literal
 
 
-Route = Literal["R1", "R2", "R3", "R4", "R5"]
+Route = Literal["R1", "R2", "R3", "R4", "R5", "R4T"]
 OUTPUT_PDF = {"R2", "R3"}
 ROUTE_NAMES = {
     "R1": "EPUB → Markdown",
     "R2": "Markdown → PDF",
     "R3": "EPUB → PDF",
     "R4": "PDF → Markdown",
+    "R4T": "公式图片 → LaTeX",
     "R5": "Word → Markdown",
 }
 AUTO_ROUTES = dict.fromkeys((".md", ".markdown", ".mkd", ".mdown", ".txt"), "R2") | {
@@ -35,6 +36,8 @@ class ResolvedTools:
     xelatex: Path | None = None
     edge: Path | None = None
     ocr_model_dir: Path | None = None
+    paddle_python: Path | None = None
+    formula_models: Path | None = None
 
 
 @dataclass(frozen=True)
@@ -44,6 +47,7 @@ class JobRequest:
     stage_dir: Path
     toc: bool = False
     page_size: Literal["auto", "a4"] = "auto"
+    formula_images: bool = False
 
 
 @dataclass(frozen=True)
@@ -65,6 +69,7 @@ class Row:
     percent: int | None = None
     error_kind: str = ""
     error_page: int | None = None
+    formula_images: bool = False
 
 
 class Queue:
@@ -78,13 +83,13 @@ class Queue:
             for row in self.rows
         )
 
-    def add(self, source: Path) -> Row | None:
+    def add(self, source: Path, *, formula_edition=False) -> Row | None:
         suffix = source.suffix.lower()
         if suffix == ".doc":
             raise JobError("旧版 .doc 请先另存为 .docx。", "unsupported")
         if suffix not in AUTO_ROUTES:
             raise JobError("请选择 EPUB、PDF、Markdown、TXT 或 Word 文件。", "unsupported")
-        route = AUTO_ROUTES[suffix]
+        route = "R4T" if formula_edition else AUTO_ROUTES[suffix]
         if self._duplicate(source, route):
             return None
         row = Row(source)

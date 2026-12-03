@@ -113,7 +113,13 @@ def run_job(request: JobRequest, tools: ResolvedTools, emit: Progress) -> JobRes
         from formatdesk.pdf_markdown import pdf_to_markdown
 
         target = request.stage_dir / "result" / (request.source.stem + ".md")
-        return JobResult(target, pdf_to_markdown(source, target, tools.ocr_model_dir, emit))
+        optional = (tools.paddle_python, tools.formula_models) if request.formula_images else None
+        return JobResult(target, pdf_to_markdown(source, target, tools.ocr_model_dir, emit, optional))
+    if request.route == "R4T":
+        from formatdesk.formulas import convert_image_edition
+        target = request.stage_dir / "result" / source.name
+        return JobResult(target, convert_image_edition(source, target, (tools.paddle_python, tools.formula_models),
+                                                       request.stage_dir.parent, emit))
     raise JobError("当前转换路线尚未接入。", "unsupported")
 
 
@@ -149,7 +155,8 @@ def worker_main(stage: Path) -> int:
                 if entry and not Path(entry).is_relative_to(bundle)
             )
         raw = json.loads((stage / "request.json").read_text(encoding="utf-8"))
-        request = JobRequest(Path(raw["source"]), raw["route"], stage, raw["toc"], raw["page_size"])
+        request = JobRequest(Path(raw["source"]), raw["route"], stage, raw["toc"], raw["page_size"],
+                             raw.get("formula_images", False))
         tools = ResolvedTools(**{k: Path(v) if v else None for k, v in raw["tools"].items()})
         result = run_job(request, tools, emit)
         payload = {"main": str(result.staged_main), "warnings": list(result.warnings)}

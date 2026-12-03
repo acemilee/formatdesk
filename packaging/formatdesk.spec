@@ -18,6 +18,7 @@ datas += [(str(ocr / "models" / name), "rapidocr/models") for name in (
 )]
 datas += copy_metadata("rapidocr")
 datas.append((str(app_icon), "assets"))
+datas.append((str(src / "formatdesk" / "formula_engine.py"), "."))
 datas += [(str(root / "packaging" / name), "licenses/epub2pdf") for name in ("LICENSE", "THIRD_PARTY_NOTICES.md")]
 excluded = [
     "PyQt6", "PyQt5", "PySide2", "tkinter", "torch", "torchvision", "paddle", "paddleocr",

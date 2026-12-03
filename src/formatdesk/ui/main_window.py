@@ -1,9 +1,11 @@
 """Queue-first desktop window."""
 
 import shutil
+import sys
 from pathlib import Path
 
 from PySide6.QtCore import QSize, Qt, QTimer
+from PySide6.QtGui import QColor, QPalette
 from PySide6.QtWidgets import (
     QAbstractItemView, QCheckBox, QDialog, QDialogButtonBox, QFileDialog, QFormLayout, QFrame, QHeaderView, QHBoxLayout, QLabel, QLineEdit,
     QMainWindow, QMessageBox, QProgressBar, QPushButton, QScrollArea, QSizePolicy, QTableWidget,
@@ -40,6 +42,23 @@ def button(text, name, glyph=None):
         widget.setIcon(icon(glyph, name == "startButton"))
         widget.setIconSize(QSize(16, 16))
     return widget
+
+
+class TargetComboBox(QComboBox):
+    def mousePressEvent(self, event):
+        if event.button() == Qt.MouseButton.LeftButton:
+            # Opening on press arms Qt's release guard, which can swallow a fast choice.
+            event.accept()
+        else:
+            super().mousePressEvent(event)
+
+    def mouseReleaseEvent(self, event):
+        if event.button() == Qt.MouseButton.LeftButton:
+            event.accept()
+            if self.rect().contains(event.position().toPoint()):
+                self.showPopup()
+        else:
+            super().mouseReleaseEvent(event)
 
 
 class MainWindow(QMainWindow):
@@ -95,6 +114,10 @@ class MainWindow(QMainWindow):
         self.count = label("0 项", "muted")
         queue_header.addWidget(self.count)
         queue_header.addStretch()
+        resume = button("打开含图版", "resumeFormula")
+        resume.setToolTip("打开第一步生成的 Markdown，继续识别公式为 LaTeX")
+        resume.clicked.connect(self.open_image_edition)
+        queue_header.addWidget(resume)
         add = button("添加文件", "addButton", "add")
         add.clicked.connect(self.choose_files)
         queue_header.addWidget(add)
@@ -165,7 +188,7 @@ class MainWindow(QMainWindow):
         detail.addWidget(self.filename)
         self.format_label = label("输出格式：Markdown 或 PDF", "muted")
         detail.addWidget(self.format_label)
-        self.target = QComboBox()
+        self.target = TargetComboBox()
         self.target.setObjectName("targetCombo")
         self.target.setAccessibleName("EPUB 输出格式")
         self.target.addItem("请选择输出格式", "")
@@ -183,6 +206,20 @@ class MainWindow(QMainWindow):
         self.toc.setObjectName("tocCheck")
         self.toc.toggled.connect(self.change_options)
         detail.addWidget(self.toc)
+        self.formula_images = QCheckBox("保留原位公式裁图")
+        palette = self.formula_images.palette()
+        for role, color in ((QPalette.ColorRole.WindowText, "#191a1b"),
+                            (QPalette.ColorRole.Highlight, "#454c50"),
+                            (QPalette.ColorRole.Base, "#ffffff"),
+                            (QPalette.ColorRole.Text, "#191a1b")):
+            palette.setColor(role, QColor(color))
+        self.formula_images.setPalette(palette)
+        self.formula_images.setToolTip("扫描 PDF 第一步：生成含图版，可稍后识别为 LaTeX")
+        self.formula_images.toggled.connect(self.change_options)
+        detail.addWidget(self.formula_images)
+        self.enhance = button("识别公式为 LaTeX", "enhanceFormula")
+        self.enhance.clicked.connect(lambda: self.add_edition(self.selected_row().final))
+        detail.addWidget(self.enhance)
         self.info = label("", "muted")
         self.info.setWordWrap(True)
         detail.addWidget(self.info)
@@ -235,7 +272,8 @@ class MainWindow(QMainWindow):
         self.start = button("开始转换", "startButton", "start")
         self.start.clicked.connect(self.take_primary_action)
         right.addWidget(self.start)
-        focus_order = [self.start, drop, add, self.table, self.target, self.page_size, self.toc,
+        focus_order = [self.start, drop, add, resume, self.table, self.target, self.page_size, self.toc,
+                       self.formula_images, self.enhance,
                        *self.tool_actions.values(), self.change_output_button, self.open_result, self.open_folder,
                        self.cancel_button, self.retry_button, self.cancel_current_button, self.cancel_batch_button,
                        self.path_text, out, tool_button]
@@ -317,6 +355,24 @@ class MainWindow(QMainWindow):
         if row:
             row.page_size = self.page_size.currentData()
             row.toc = self.toc.isChecked()
+            row.formula_images = self.formula_images.isChecked() and row.route == "R4"
+
+    def open_image_edition(self):
+        filename, _ = QFileDialog.getOpenFileName(self, "选择含图版 Markdown", "", "Markdown (*.md)")
+        if filename:
+            self.add_edition(Path(filename))
+
+    def add_edition(self, path):
+        if not (path.parent / "formulas.json").is_file():
+            self.notice.setText("请选择由“保留原位公式裁图”生成的含图版 Markdown。")
+            return
+        row = self.queue.add(path, formula_edition=True)
+        if row is None:
+            self.notice.setText("这份含图版已在队列中")
+            return
+        self.check_ready(row)
+        self.refresh()
+        self.table.selectRow(len(self.rows)-1)
 
     def refresh(self):
         old = self.table.currentRow()
@@ -370,6 +426,12 @@ class MainWindow(QMainWindow):
         self.toc.setVisible(bool(row and row.route == "R2"))
         self.page_size.setEnabled(editable)
         self.toc.setEnabled(editable)
+        self.formula_images.blockSignals(True)
+        self.formula_images.setChecked(bool(row and row.formula_images))
+        self.formula_images.blockSignals(False)
+        self.formula_images.setVisible(bool(row and row.route == "R4"))
+        self.formula_images.setEnabled(editable)
+        self.enhance.setVisible(bool(row and row.final and row.formula_images))
         info = row.message if row else ""
         missing = self.missing_tools(row) if row and row.status == "待就绪" else []
         if row and row.status == "失败":
@@ -463,7 +525,10 @@ class MainWindow(QMainWindow):
             model_dir = Path(raw_models)
         else:
             model_dir = default_model_dir()
-        return ResolvedTools(pandoc=pandoc, xelatex=xelatex, edge=edge, ocr_model_dir=model_dir)
+        py = self.config["paddle_python"] or shutil.which("python") or r"F:\python313\python.exe"
+        model_root = self.config["formula_models"] or str(Path(sys.executable).parent / "formula-models")
+        return ResolvedTools(pandoc=pandoc, xelatex=xelatex, edge=edge, ocr_model_dir=model_dir,
+                             paddle_python=Path(py), formula_models=Path(model_root))
 
     def edit_tools(self, focus_field=None):
         dialog = QDialog(self)
@@ -478,6 +543,8 @@ class MainWindow(QMainWindow):
             ("xelatex_path", "XeLaTeX 程序"),
             ("edge_path", "Microsoft Edge 程序"),
             ("ocr_model_dir", "OCR 模型目录"),
+            ("paddle_python", "公式识别 Python"),
+            ("formula_models", "公式模型目录"),
         ):
             field = QLineEdit(self.config[key])
             field.setObjectName(key)
@@ -594,7 +661,8 @@ class MainWindow(QMainWindow):
             row.status = "转换中"
             row.message = "正在启动工作进程"
             self.refresh()
-            self.worker.start(JobRequest(row.source, row.route, self.stage, row.toc, row.page_size), self.batch_tools)
+            self.worker.start(JobRequest(row.source, row.route, self.stage, row.toc, row.page_size,
+                                         row.formula_images), self.batch_tools)
         except Exception as exc:
             self.on_stopped(None, exc, False)
 

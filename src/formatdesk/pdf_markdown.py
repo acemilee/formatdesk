@@ -1,6 +1,8 @@
 """PDF text and scan extraction based on the local streaming OCR probe."""
 
 from importlib.util import find_spec
+from contextlib import ExitStack
+import json
 from pathlib import Path
 from urllib.parse import quote
 
@@ -24,7 +26,7 @@ def default_model_dir() -> Path | None:
     return Path(spec.origin).parent / "models" if spec and spec.origin else None
 
 
-def pdf_to_markdown(source: Path, target: Path, models: Path | None, emit):
+def pdf_to_markdown(source: Path, target: Path, models: Path | None, emit, formula_tools=None):
     import pymupdf
 
     try:
@@ -35,7 +37,9 @@ def pdf_to_markdown(source: Path, target: Path, models: Path | None, emit):
     engine = None
     images_dir = target.parent / "images"
     saved = {}
-    with document, target.open("w", encoding="utf-8", newline="\n") as stream:
+    layout_engine = None
+    items = []
+    with ExitStack() as stack, document, target.open("w", encoding="utf-8", newline="\n") as stream:
         if not document.is_pdf or document.needs_pass or document.page_count == 0:
             raise JobError("PDF 没有可读页面或需要密码。请先在阅读器中检查。", "input")
         for number, page in enumerate(document, 1):
@@ -74,8 +78,17 @@ def pdf_to_markdown(source: Path, target: Path, models: Path | None, emit):
                         })
                     emit(f"识别第 {number} / {document.page_count} 页", (number - 1) * 100 // document.page_count)
                     png = page.get_pixmap(dpi=150, alpha=False).tobytes("png")
-                    recognized = engine(png)
-                    text = "\n".join(recognized.txts or ()).strip()
+                    if formula_tools:
+                        from formatdesk import formulas
+                        if layout_engine is None:
+                            layout_engine = stack.enter_context(formulas.Inference(
+                                formula_tools, "PP-DocLayout-S", target.parent.parent))
+                        page_items, masked = formulas.locate(layout_engine, page, png, target.parent, number)
+                        text = formulas.merge_lines(engine(masked), page_items).strip()
+                        items.extend(page_items)
+                    else:
+                        recognized = engine(png)
+                        text = "\n".join(recognized.txts or ()).strip()
                     if not text:
                         if page.get_pixmap(dpi=48, colorspace=pymupdf.csGRAY, alpha=False).is_unicolor:
                             stream.write(f"<!-- page {number} blank -->\n\n")
@@ -110,6 +123,12 @@ def pdf_to_markdown(source: Path, target: Path, models: Path | None, emit):
                 raise
             except (OSError, ValueError, RuntimeError) as exc:
                 raise JobError(f"第 {number} 页无法完成转换。{exc}", "pdf_page", number) from exc
+    if formula_tools:
+        from formatdesk import formulas
+        manifest = dict(version=1, source_sha256=formulas.fingerprint(source), md=target.name,
+                        md_sha256=formulas.fingerprint(target), items=items, coordinates="rotated page points",
+                        layout=layout_engine.identity if layout_engine else None)
+        (target.parent / formulas.MANIFEST).write_text(json.dumps(manifest, indent=2), "utf8")
     return ()
 
 
