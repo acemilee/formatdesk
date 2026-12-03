@@ -2,11 +2,13 @@
 
 Windows 桌面文档转换工具，统一处理五条路线：
 
-- Markdown / Word → PDF（Pandoc，PDF 输出需 XeLaTeX + ctex）
-- EPUB → PDF（系统 Microsoft Edge）
 - EPUB → Markdown
+- Markdown → PDF（Pandoc；PDF 输出需 XeLaTeX + ctex）
+- EPUB → PDF（系统 Microsoft Edge）
 - PDF → Markdown（文字层优先，扫描页走 RapidOCR）
-- 扫描 PDF → 含图版 Markdown → 可选 LaTeX 公式版
+- Word → Markdown（Pandoc，支持 `.docx`；旧式 `.doc` 需先转存）
+
+扫描 PDF 还可以在 PDF → Markdown 路线中输出“正文 + 原位公式图片”的含图版，再从应用内替换为 LaTeX 公式版。
 
 ## 当前版本
 
