@@ -18,6 +18,10 @@ Windows 桌面文档转换工具，统一处理五条路线：
 
 本仓库只包含源码、测试和工程文档；**不包含**模型权重、构建产物、样书 PDF 和转换输出。
 
+## 安装版
+
+从 [Releases](https://github.com/acemilee/formatdesk/releases) 下载 `FormatDesk-0.1.2-setup.exe`（约 506 MB），双击安装。安装程序按当前用户安装，不需要管理员权限；安装包内含公式模型，公式图片替换仍需要本机 Paddle Python 环境，详见 [docs/HANDOFF.md](docs/HANDOFF.md#复验入口)。
+
 ## 从源码运行
 
 需要 Python 3.13（项目在本机以 3.13 验证）及 `PySide6`、`PyMuPDF`、`rapidocr`、`onnxruntime` 等运行依赖。
