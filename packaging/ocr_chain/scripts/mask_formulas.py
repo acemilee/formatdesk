@@ -1,0 +1,119 @@
+"""把版面检测出的指定块涂白，供文本 OCR 使用（运行在 envs/tools 中）。
+
+为什么先涂白：行间公式与公式编号如果留给文本引擎，会被识别成 ``lg D d``、
+``(1.5)`` 这类残渣混进正文。M1 在像素层先把公式区去掉，文本引擎只读正文；
+公式本身另走公式引擎（M1 只回填行间公式，行内公式留到 M2）。
+
+同时可选生成调试叠图：把每个版面块按标签着色画在原图上，便于人工核对。
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+from pathlib import Path
+
+from PIL import Image, ImageDraw
+
+# 叠图配色（RGB）
+_COLORS = {
+    "formula": (220, 30, 30),
+    "formula_number": (230, 120, 20),
+    "text": (30, 120, 220),
+    "paragraph_title": (30, 160, 90),
+    "header": (150, 60, 200),
+    "footer": (150, 60, 200),
+    "number": (150, 60, 200),
+    "figure": (120, 120, 120),
+    "table": (120, 120, 120),
+}
+
+
+def _parse_labels(value: str) -> set[str]:
+    return {part.strip() for part in value.split(",") if part.strip()}
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description="mask layout blocks")
+    parser.add_argument("--page", required=True)
+    parser.add_argument("--layout", required=True, help="layout_blocks 的结果 JSON")
+    parser.add_argument("--out", required=True, help="涂白后的整页图片")
+    parser.add_argument(
+        "--labels",
+        default="formula,formula_number,header,number,footer",
+        help="要涂白的标签（逗号分隔）",
+    )
+    parser.add_argument("--expand", type=int, default=4, help="外扩像素，盖住细笔画/下标")
+    parser.add_argument(
+        "--keep",
+        default="",
+        help="不涂白的区域 id（逗号分隔），用于保留行内公式让文本引擎当普通字符读",
+    )
+    parser.add_argument("--debug-out", default="", help="调试叠图输出路径（可选）")
+    args = parser.parse_args()
+
+    masked_labels = _parse_labels(args.labels)
+    kept_regions = _parse_labels(args.keep)
+    payload = json.loads(Path(args.layout).read_text(encoding="utf-8"))
+    items = payload.get("items") or []
+    width, height = (payload.get("extra") or {}).get("page_size") or (0, 0)
+
+    image = Image.open(args.page).convert("RGB")
+    draw = ImageDraw.Draw(image)
+
+    masked = 0
+    for item in items:
+        label = item.get("label")
+        box = item.get("box")
+        if label not in masked_labels or not box:
+            continue
+        if item.get("region_id") in kept_regions:
+            continue
+        x1, y1, x2, y2 = (int(round(float(v))) for v in box)
+        x1 = max(0, x1 - args.expand)
+        y1 = max(0, y1 - args.expand)
+        x2 = min(image.width, x2 + args.expand)
+        y2 = min(image.height, y2 + args.expand)
+        draw.rectangle([x1, y1, x2, y2], fill=(255, 255, 255))
+        masked += 1
+
+    out_path = Path(args.out)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    image.save(out_path)
+
+    debug_path = ""
+    if args.debug_out:
+        original = Image.open(args.page).convert("RGB")
+        overlay = ImageDraw.Draw(original)
+        for item in items:
+            box = item.get("box")
+            if not box:
+                continue
+            label = item.get("label") or "unknown"
+            color = _COLORS.get(label, (90, 90, 90))
+            x1, y1, x2, y2 = (int(round(float(v))) for v in box)
+            overlay.rectangle([x1, y1, x2, y2], outline=color, width=2)
+            overlay.text((x1 + 2, max(0, y1 - 14)), f"{item.get('region_id')} {label}", fill=color)
+        debug_path = str(Path(args.debug_out))
+        Path(debug_path).parent.mkdir(parents=True, exist_ok=True)
+        original.save(debug_path)
+
+    print(
+        json.dumps(
+            {
+                "ok": True,
+                "page": args.page,
+                "out": str(out_path),
+                "masked": masked,
+                "labels": sorted(masked_labels),
+                "page_size": [image.width, image.height] if not width else [width, height],
+                "debug": debug_path,
+            },
+            ensure_ascii=False,
+        )
+    )
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

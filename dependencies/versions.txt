@@ -1,0 +1,38 @@
+# 版本清单（2026-12-04 本机实测，迁移基线 commit c3f33bd）
+
+系统              Windows 10/11 x64（本机 Windows 11）
+源码基线          git commit c3f33bd（远端 origin https://github.com/acemilee/formatdesk.git）
+本机分发版        FormatDesk.exe 13,222,954 B
+                  SHA-256 795F733236839BAF74DA689E9B88507FE2F2558DDD2F0B4A058BC89807D81835
+                  _internal 460 文件（PyInstaller 6.22.3 one-dir）
+
+## 项目 venv（开发/测试/构建，Python 3.13）
+Python            3.13.17
+PySide6           6.11.3（含 Addons/Essentials、shiboken6）
+PyMuPDF           2.2（pymupdf_layout 2.2 / pymupdf4llm 2.2 随依赖带入）
+RapidOCR          3.10.0（onnxruntime 1.32.0；随包模型见 models.txt）
+pikepdf           10.18.3（依赖 pikepdf.libs 下的 msvcp140 / qpdf30 DLL）
+pypdf 7.2.0 / EbookLib 0.21 / lxml 6.2.1 / fontTools 4.69.1
+pytest 9.2.0 / psutil 7.2.2
+完整清单：requirements-project.txt
+
+## OCR 支持目录 envs（uv venv，Python 3.12.16）
+tools             pypdfium2 5.4.0、Pillow 11.3.0、numpy 2.5.5、matplotlib 3.10.8
+                  （requirements-ocr-tools.txt）
+paddle            paddlepaddle 3.3.1、paddleocr 3.7.0、paddlex 3.7.2、
+                  latex2mathml 3.81.1、opencv-contrib-python 4.10.0.84
+                  （requirements-ocr-paddle.txt）
+rapidocr          rapidocr 3.10.0、onnxruntime 1.32.0
+                  （requirements-ocr-rapidocr.txt）
+
+## 外部工具（不随包）
+Microsoft Edge    158.0.4370.45（仅 R3 EPUB→PDF）
+Pandoc            3.10（R2 Markdown→PDF、R5 Word→MD）
+XeLaTeX           TeX Live 2026（R2 需要 ctex）
+uv                0.13.7（重建 OCR envs）
+PyInstaller       6.22.3（构建 exe，可装在任意 Python 3.13 环境）
+
+## 说明
+- 本清单是“事实记录”，不是锁定文件；pip/uv 安装按各 requirements 文件。
+- OCR envs 是 uv venv，pyvenv.cfg 指向创建时的 Python；换机必须重建，不能直接复制。
+- 模型不随源码包分发，下载方式见 models.txt。
