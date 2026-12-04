@@ -1,0 +1,950 @@
+"""M1：把 PDF 单页转成「结构 + 正文 + 行间公式」的 markdown。
+
+流水线（每一步都在自己的环境里跑）：
+
+1. 渲染页面（envs/tools，pypdfium2）；
+2. 版面检测（envs/paddle，PP-DocLayout_plus-L，输出全部版面块）；
+3. 涂白公式/编号/页眉/页码（envs/tools，Pillow）——文本 OCR 不接触公式像素；
+4. 正文识别（envs/rapidocr，对涂白后的整页做行识别）；
+5. 公式编号识别（envs/rapidocr，对每个编号裁剪图）；
+6. 行间公式识别（envs/paddle 的 PP-FormulaNet_plus-M 或 envs/texo 的 Texo，批量一次加载；
+   ``--sr`` 可在识别前做轻量超分，用于 T0-1 结论的复验）；
+7. 组装：按阅读顺序输出 markdown、blocks.jsonl 与调试叠图。
+
+M2（阶段 A）：版面检出的行内公式在视觉行内回填 $latex$；
+M3（阶段 A.5）：补一道 Pix2Text MFD-1.5 行内公式检测，把 plus-L 没标出的行内符号
+（如 ε_r、P_r、P_i）送同一批 plus-M 识别并回填；未检出/识别失败的保持原文。
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import re
+import subprocess
+import sys
+import tempfile
+import time
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "src"))
+
+from ocr_hub.registry import get as get_engine  # noqa: E402
+from ocr_hub.runner import run_adapter_command, run_engine  # noqa: E402
+
+PDF_DEFAULT = ROOT / "实用射频测试和测量.pdf"
+TOOLS_PY = ROOT / "envs" / "tools" / "Scripts" / "python.exe"
+PADDLE_ENV = {
+    "PADDLE_PDX_CACHE_HOME": str(ROOT / "models" / "paddlex"),
+    "PADDLE_PDX_MODEL_SOURCE": "bos",
+    "PADDLE_PDX_DISABLE_MODEL_SOURCE_CHECK": "True",
+}
+TEXT_LABELS = {"text", "paragraph_title", "figure_title"}
+MASKED_LABELS = "formula,formula_number,header,number,footer,table"
+FORMULA_ENGINES = {
+    "ppformulanet-plus-m": {
+        "adapter": "formula_batch",
+        "venv": "paddle",
+        "label": "PP-FormulaNet_plus-M",
+        "env": PADDLE_ENV,
+        "args": ["--model", "PP-FormulaNet_plus-M"],
+    },
+    "texo": {
+        "adapter": "texo_batch",
+        "venv": "texo",
+        "label": "Texo",
+        "env": {},
+        "args": ["--model-dir", str(ROOT / "models" / "texo")],
+    },
+}
+SR_CHOICES = ["none", "fsrcnn_x2", "fsrcnn_x3", "espcn_x2", "espcn_x3"]
+RAPIDOCR_PY = ROOT / "envs" / "rapidocr" / "Scripts" / "python.exe"
+INLINE_DETECT_SCRIPT = ROOT / "scripts" / "inline_detect.py"
+MFD_MODEL = ROOT / "models" / "pix2text-mfd-1.5" / "pix2text-mfd-1.5.onnx"
+INLINE_MAX = 16
+INLINE_MIN_WIDTH = 28.0  # 150dpi 像素
+INLINE_MIN_HEIGHT = 18.0
+INLINE_OVERLAP_SKIP = 0.2
+INLINE_MIN_SCORE = 0.35
+INLINE_PAD = 4
+
+
+def _no_window_kwargs() -> dict:
+    """GUI 后端（pythonw）调用 tools 环境 python.exe 时不弹控制台窗口。"""
+    if os.name == "nt":
+        return {"creationflags": subprocess.CREATE_NO_WINDOW}
+    return {}
+
+
+# ---------------------------------------------------------------- 基础工具
+
+
+def _run_tools(args: list[str], timeout_s: float = 600.0) -> dict:
+    """在 envs/tools 里跑一个脚本，取它最后一行 JSON。"""
+    proc = subprocess.run(
+        [str(TOOLS_PY), *args],
+        cwd=str(ROOT),
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=timeout_s,
+        **_no_window_kwargs(),
+    )
+    if proc.returncode != 0:
+        raise RuntimeError(f"tools 脚本失败: {args}\n{proc.stderr[-2000:]}")
+    lines = [line for line in proc.stdout.splitlines() if line.strip()]
+    for line in reversed(lines):
+        try:
+            return json.loads(line)
+        except json.JSONDecodeError:
+            continue
+    raise RuntimeError(f"tools 脚本没有输出 JSON: {args}\n{proc.stdout[-2000:]}")
+
+
+def _box_of(item: dict) -> tuple[float, float, float, float]:
+    x1, y1, x2, y2 = item["box"]
+    return float(x1), float(y1), float(x2), float(y2)
+
+
+def _center(box: tuple[float, float, float, float]) -> tuple[float, float]:
+    x1, y1, x2, y2 = box
+    return (x1 + x2) / 2.0, (y1 + y2) / 2.0
+
+
+def _line_box(item: dict) -> tuple[float, float, float, float] | None:
+    """把引擎返回的框统一成 (x1, y1, x2, y2)：兼容四点多边形与平铺 4 值。"""
+    box = item.get("box")
+    if not box:
+        return None
+    try:
+        if box and isinstance(box[0], (list, tuple)):
+            xs = [float(point[0]) for point in box]
+            ys = [float(point[1]) for point in box]
+            return min(xs), min(ys), max(xs), max(ys)
+        if len(box) == 4:
+            x1, y1, x2, y2 = (float(v) for v in box)
+            return x1, y1, x2, y2
+    except (TypeError, ValueError, IndexError):
+        return None
+    return None
+
+
+def _inside(point: tuple[float, float], box: tuple[float, float, float, float], expand: float = 0.0) -> bool:
+    x, y = point
+    x1, y1, x2, y2 = box
+    return x1 - expand <= x <= x2 + expand and y1 - expand <= y <= y2 + expand
+
+
+def _cjk(ch: str) -> bool:
+    code = ord(ch)
+    return (
+        0x4E00 <= code <= 0x9FFF
+        or 0x3400 <= code <= 0x4DBF
+        or 0x3000 <= code <= 0x303F
+        or 0xFF00 <= code <= 0xFFEF
+    )
+
+
+def _join_lines(texts: list[str]) -> str:
+    """中文行之间直接拼接，西文行之间补空格。"""
+    out = ""
+    for text in texts:
+        text = text.strip()
+        if not text:
+            continue
+        if not out:
+            out = text
+            continue
+        prev, nxt = out[-1], text[0]
+        if _cjk(prev) or _cjk(nxt) or prev in "-/":
+            out += text
+        else:
+            out += " " + text
+    return out
+
+
+def _order_segments(segments: list[dict]) -> list[dict]:
+    """把 OCR 行/片段按视觉行聚类，再按 x 排序。
+
+    只按 y1 排序会把同一行里字形高度不同的片段（括号、小数点）打乱顺序，也会把
+    被涂白公式切断的同一行拆成前后错位的片段。这里用"中心 y 聚类 + 行内按 x"
+    还原阅读顺序。
+    """
+    if not segments:
+        return []
+    rows = sorted(segments, key=lambda row: ((row["box"][1] + row["box"][3]) / 2.0, row["box"][0]))
+    heights = [row["box"][3] - row["box"][1] for row in rows]
+    median_h = sorted(heights)[len(heights) // 2] if heights else 20.0
+    tolerance = max(6.0, median_h * 0.6)
+
+    ordered: list[dict] = []
+    current: list[dict] = []
+    for row in rows:
+        cy = (row["box"][1] + row["box"][3]) / 2.0
+        if current:
+            current_cy = sum((item["box"][1] + item["box"][3]) / 2.0 for item in current) / len(current)
+            if abs(cy - current_cy) > tolerance:
+                ordered.extend(sorted(current, key=lambda item: item["box"][0]))
+                current = []
+        current.append(row)
+    if current:
+        ordered.extend(sorted(current, key=lambda item: item["box"][0]))
+    return ordered
+
+
+def _map_formula_numbers(items: list[dict]) -> tuple[list[dict], dict[str, dict]]:
+    """把公式编号框配给最近的公式：编号在公式右侧、纵向中心落在公式带内。"""
+    formulas = [item for item in items if item.get("label") == "formula"]
+    numbers = [item for item in items if item.get("label") == "formula_number"]
+    number_of: dict[str, dict] = {}
+    for formula in formulas:
+        fbox = _box_of(formula)
+        fcy = _center(fbox)[1]
+        best = None
+        best_dy = None
+        for number in numbers:
+            nbox = _box_of(number)
+            ncy = _center(nbox)[1]
+            if not (fbox[1] - 25 <= ncy <= fbox[3] + 25):
+                continue
+            if nbox[0] < fbox[2] - 30:  # 编号必须在公式右侧
+                continue
+            dy = abs(ncy - fcy)
+            if best_dy is None or dy < best_dy:
+                best, best_dy = number, dy
+        if best is not None:
+            number_of[formula["region_id"]] = best
+    return formulas, number_of
+
+
+def _normalize_number(text: str) -> str:
+    text = re.sub(r"\s+", "", text or "")
+    text = text.replace("（", "(").replace("）", ")").replace("【", "(").replace("】", ")")
+    match = re.search(r"\(?\s*([0-9]+(?:\.[0-9]+)?)\s*\)?", text)
+    return match.group(1) if match else ""
+
+
+def _sanity_check_latex(latex: str) -> tuple[bool, str]:
+    """轻量 LaTeX 健全性检查：非空、花括号配平、没有明显残片。"""
+    if not latex or not latex.strip():
+        return False, "empty"
+    depth = 0
+    index = 0
+    while index < len(latex):
+        ch = latex[index]
+        if ch == "\\":
+            index += 2
+            continue
+        if ch == "{":
+            depth += 1
+        elif ch == "}":
+            depth -= 1
+            if depth < 0:
+                return False, "unbalanced_braces"
+        index += 1
+    if depth != 0:
+        return False, "unbalanced_braces"
+    if re.search(r"\\frac\s*\{\s*\}\s*\{", latex):
+        return False, "empty_frac"
+    return True, ""
+
+
+# ---------------------------------------------------------------- 各阶段
+
+
+def ensure_page(pdf: Path, page: int, dpi: int, pages_dir: Path) -> Path:
+    target = pages_dir / f"page-{page:04d}.png"
+    if target.is_file():
+        return target
+    print(f"[m1] 渲染第 {page} 页 -> {target}", flush=True)
+    _run_tools(
+        [
+            str(ROOT / "scripts" / "render_pdf_pages.py"),
+            "--pdf",
+            str(pdf),
+            "--pages",
+            str(page),
+            "--dpi",
+            str(dpi),
+            "--out",
+            str(pages_dir),
+        ],
+        timeout_s=1800.0,
+    )
+    if not target.is_file():
+        raise RuntimeError(f"渲染后没有找到页面图片: {target}")
+    return target
+
+
+def detect_layout(page_png: Path, work_dir: Path, force: bool = False) -> dict:
+    layout_path = work_dir / f"{page_png.stem}.layout.json"
+    crops_dir = work_dir / "crops"
+    if layout_path.is_file() and not force:
+        cached = json.loads(layout_path.read_text(encoding="utf-8"))
+        if cached.get("ok", True):
+            print(f"[m1] 复用版面结果 {layout_path}", flush=True)
+            return cached
+        # 之前失败的结果不能复用（例如环境变量缺失导致 paddle 导入失败）
+        print(f"[m1] 忽略上次失败的版面缓存 {layout_path}", flush=True)
+        layout_path.unlink(missing_ok=True)
+    print("[m1] 版面检测（PP-DocLayout_plus-L）…", flush=True)
+    result = run_adapter_command(
+        "paddle",
+        "layout_blocks",
+        ["--image", str(page_png), "--out-dir", str(crops_dir)],
+        env_extra=PADDLE_ENV,
+        timeout_s=1800.0,
+    )
+    if not result.get("ok"):
+        # 版面失败时不能继续，否则会产出「有标题无正文」的空 markdown
+        raise RuntimeError("版面检测失败：" + str(result.get("error") or result))
+    layout_path.write_text(json.dumps(result, ensure_ascii=False, indent=2), encoding="utf-8")
+    return result
+
+
+def mask_page(page_png: Path, layout: dict, work_dir: Path, debug: bool, keep: list[str] | None = None) -> Path:
+    layout_path = work_dir / f"{page_png.stem}.layout.json"
+    masked_path = work_dir / f"{page_png.stem}.masked.png"
+    debug_path = work_dir / f"{page_png.stem}.debug.png" if debug else ""
+    extra: list[str] = []
+    if keep:
+        extra.extend(["--keep", ",".join(keep)])
+    print("[m1] 涂白公式/编号/页眉页码区…", flush=True)
+    info = _run_tools(
+        [
+            str(ROOT / "scripts" / "mask_formulas.py"),
+            "--page",
+            str(page_png),
+            "--layout",
+            str(layout_path),
+            "--out",
+            str(masked_path),
+            "--labels",
+            MASKED_LABELS,
+            *extra,
+            *(["--debug-out", str(debug_path)] if debug_path else []),
+        ]
+    )
+    if not masked_path.is_file():
+        raise RuntimeError("涂白失败：" + json.dumps(info, ensure_ascii=False))
+    return masked_path
+
+
+def _iou(a: tuple[float, float, float, float], b: tuple[float, float, float, float]) -> float:
+    x1, y1 = max(a[0], b[0]), max(a[1], b[1])
+    x2, y2 = min(a[2], b[2]), min(a[3], b[3])
+    if x2 <= x1 or y2 <= y1:
+        return 0.0
+    inter = (x2 - x1) * (y2 - y1)
+    union = (a[2] - a[0]) * (a[3] - a[1]) + (b[2] - b[0]) * (b[3] - b[1]) - inter
+    return inter / union if union > 0 else 0.0
+
+
+def detect_inline_formulas(page_png: Path, layout: dict, work_dir: Path, dpi: int, force: bool = False) -> dict:
+    """用 Pix2Text MFD-1.5（ONNX）补检行内公式（embedding），并入 layout；只增不改 plus-L 的结构。"""
+    info = {"detected": 0, "added": 0, "infer_ms": None}
+    if not INLINE_DETECT_SCRIPT.is_file() or not MFD_MODEL.is_file() or not RAPIDOCR_PY.is_file():
+        print("[m1] 跳过行内公式检测（缺少 MFD 模型或 rapidocr 环境）", flush=True)
+        return info
+    cache = work_dir / f"{page_png.stem}.inline.json"
+    if cache.is_file() and not force:
+        payload = json.loads(cache.read_text(encoding="utf-8"))
+        print(f"[m1] 复用行内公式检测 {cache}", flush=True)
+    else:
+        print("[m1] 行内公式检测（Pix2Text MFD-1.5）…", flush=True)
+        out = work_dir / f"{page_png.stem}.inline.raw.json"
+        completed = subprocess.run(
+            [
+                str(RAPIDOCR_PY),
+                str(INLINE_DETECT_SCRIPT),
+                "--image",
+                str(page_png),
+                "--model",
+                str(MFD_MODEL),
+                "--out",
+                str(out),
+                "--imgsz",
+                "1280",
+                "--conf",
+                "0.25",
+            ],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=600.0,
+            **_no_window_kwargs(),
+        )
+        if completed.returncode != 0 or not out.is_file():
+            tail = (completed.stderr or completed.stdout or "")[-300:]
+            print(f"[m1] 行内公式检测失败，跳过：{tail}", flush=True)
+            return info
+        payload = json.loads(out.read_text(encoding="utf-8"))
+        cache.write_text(json.dumps(payload, ensure_ascii=False, indent=1), encoding="utf-8")
+
+    detections = payload.get("detections") or []
+    info["detected"] = sum(1 for det in detections if det.get("type") == "embedding")
+    info["infer_ms"] = payload.get("infer_ms")
+    items = layout.get("items") or []
+    occupied = [
+        _box_of(item)
+        for item in items
+        if item.get("label") in {"formula", "formula_number", "table"} and item.get("box")
+    ]
+    scale = dpi / 150.0
+    crops_dir = work_dir / "crops"
+    crops_dir.mkdir(parents=True, exist_ok=True)
+    used = {str(item.get("region_id")) for item in items}
+    added: list[dict] = []
+    page_image = None
+    for det in detections:
+        if det.get("type") != "embedding":
+            continue
+        box = [float(v) for v in det.get("box") or []]
+        if len(box) != 4:
+            continue
+        width, height = box[2] - box[0], box[3] - box[1]
+        if float(det.get("score") or 0.0) < INLINE_MIN_SCORE:
+            continue
+        if width < INLINE_MIN_WIDTH * scale or height < INLINE_MIN_HEIGHT * scale:
+            continue
+        if any(_iou(box, other) > INLINE_OVERLAP_SKIP for other in occupied):
+            continue
+        index = 1
+        while f"mfd-{index:02d}" in used:
+            index += 1
+        rid = f"mfd-{index:02d}"
+        used.add(rid)
+        if page_image is None:
+            from PIL import Image
+
+            page_image = Image.open(page_png).convert("RGB")
+        pad = int(round(INLINE_PAD * scale))
+        crop_box = (
+            max(0, int(box[0]) - pad),
+            max(0, int(box[1]) - pad),
+            min(page_image.width, int(box[2]) + pad),
+            min(page_image.height, int(box[3]) + pad),
+        )
+        crop = page_image.crop(crop_box)
+        crop = crop.resize((crop.width * 2, crop.height * 2), Image.LANCZOS)
+        canvas = Image.new("RGB", (crop.width + 48, crop.height + 48), "white")
+        canvas.paste(crop, (24, 24))
+        crop_path = crops_dir / f"{rid}.png"
+        canvas.save(crop_path)
+        added.append(
+            {
+                "label": "formula",
+                "score": det.get("score"),
+                "box": box,
+                "region_id": rid,
+                "crop": str(crop_path),
+                "source": "mfd",
+            }
+        )
+        if len(added) >= INLINE_MAX:
+            break
+    if added:
+        items.extend(added)
+        layout["items"] = items
+        # 版面 JSON 会被 mask_formulas.py 重新读取，必须把新增块写回去，否则行内区不会被涂白
+        layout_path = work_dir / f"{page_png.stem}.layout.json"
+        layout_path.write_text(json.dumps(layout, ensure_ascii=False, indent=2), encoding="utf-8")
+    info["added"] = len(added)
+    print(f"[m1] 行内公式检测：MFD 检出 {info["detected"]} 个，过滤后纳入 {len(added)} 个", flush=True)
+    return info
+
+
+def ocr_text(masked_png: Path) -> dict:
+    print("[m1] 正文识别（rapidocr，涂白后的整页）…", flush=True)
+    return run_engine(get_engine("rapidocr"), masked_png, timeout_s=600.0)
+
+
+def ocr_number_crop(crop: Path) -> dict:
+    return run_engine(get_engine("rapidocr"), crop, timeout_s=120.0)
+
+
+def ocr_formulas(crops: list[dict], work_dir: Path, engine: str = "ppformulanet-plus-m", sr: str = "none") -> dict[str, dict]:
+    """批量识别行间公式；返回 region_id -> 结果。"""
+    if not crops:
+        return {}
+    spec = FORMULA_ENGINES.get(engine)
+    if spec is None:
+        raise SystemExit(f"未知公式引擎 {engine!r}；可选: {', '.join(FORMULA_ENGINES)}")
+    manifest = work_dir / "formula_manifest.json"
+    manifest.write_text(json.dumps(crops, ensure_ascii=False, indent=2), encoding="utf-8")
+    sr_note = "" if sr == "none" else f"，超分 {sr}"
+    print(f"[m1] 行间公式识别（{spec['label']}{sr_note}，{len(crops)} 个）…", flush=True)
+    opts = [f"manifest={manifest}"]
+    if sr != "none":
+        opts.append(f"sr={sr}")
+    result = run_adapter_command(
+        spec["venv"],
+        spec["adapter"],
+        [*spec["args"], *[value for opt in opts for value in ("--opt", opt)]],
+        env_extra=spec["env"],
+        timeout_s=3600.0,
+    )
+    out: dict[str, dict] = {}
+    for item in result.get("items") or []:
+        out[str(item.get("id"))] = item
+    return out
+
+
+def ocr_tables(page_png: Path, layout: dict, work_dir: Path, force: bool = False) -> dict[str, dict]:
+    """识别版面里的表格区域（T1：OpenCV 线框 + PP-OCRv6 单元格识别）；返回 region_id -> 结果。"""
+    blocks = [item for item in layout.get("items") or [] if item.get("label") == "table"]
+    cache = work_dir / f"{page_png.stem}.tables.json"
+    if cache.is_file() and not force:
+        print(f"[m1] 复用表格识别结果 {cache}", flush=True)
+        payload = json.loads(cache.read_text(encoding="utf-8"))
+    elif not blocks:
+        payload = {"items": []}
+    else:
+        layout_path = work_dir / f"{page_png.stem}.layout.json"
+        print(f"[m1] 表格识别（OpenCV 线框 + PP-OCRv6_medium_rec，{len(blocks)} 个）…", flush=True)
+        payload = run_adapter_command(
+            "paddle",
+            "table_ocr",
+            ["--image", str(page_png), "--opt", f"layout={layout_path}"],
+            env_extra=PADDLE_ENV,
+            timeout_s=1800.0,
+        )
+        cache.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+    return {str(item.get("id")): item for item in payload.get("items") or []}
+
+
+# ---------------------------------------------------------------- 组装
+
+
+def _visual_rows(segments: list[dict]) -> list[list[dict]]:
+    """把同一视觉行的 OCR 片段聚成一排。
+
+    行内公式被涂白后，正文 OCR 往往把一行切成「式中，」「为反射功率，」等多个
+    片段，行内公式框正好落在片段之间的空隙里。这里先按中心 y 聚行，再按 x 排序，
+    供 assemble 把片段与 $latex$ 一起交织。
+    """
+    if not segments:
+        return []
+    rows = sorted(segments, key=lambda row: ((row["box"][1] + row["box"][3]) / 2.0, row["box"][0]))
+    heights = [row["box"][3] - row["box"][1] for row in rows]
+    median_h = sorted(heights)[len(heights) // 2] if heights else 20.0
+    tolerance = max(6.0, median_h * 0.6)
+    groups: list[list[dict]] = []
+    current: list[dict] = []
+    for row in rows:
+        cy = (row["box"][1] + row["box"][3]) / 2.0
+        if current:
+            current_cy = sum((item["box"][1] + item["box"][3]) / 2.0 for item in current) / len(current)
+            if abs(cy - current_cy) > tolerance:
+                groups.append(current)
+                current = []
+        current.append(row)
+    if current:
+        groups.append(current)
+    return [sorted(group, key=lambda item: item["box"][0]) for group in groups]
+
+
+def _sanitize_inline_math(latex: str) -> str:
+    """过滤行内公式的误检/杂讯：单字符、括号字母、纯文本、中文混入一律丢弃。"""
+    latex = str(latex or "").strip().strip("$").strip()
+    latex = latex.rstrip("，,；;。.").strip()
+    if not latex or len(latex) > 80 or "\n" in latex or re.search(r"[\u4e00-\u9fff]", latex):
+        return ""
+    bare = re.sub(r"\\left|\\right|\\bigl|\\bigr|\\Bigl|\\Bigr|\\middle", "", latex)
+    bare = re.sub(r"[{}()\[\]\s]", "", bare)
+    if re.fullmatch(r"[A-Za-z0-9]", bare):
+        return ""
+    if re.fullmatch(r"[0-9A-Za-z.]+", latex):
+        return ""
+    return latex
+
+
+def assemble(
+    layout: dict,
+    text_result: dict,
+    formulas: dict[str, dict],
+    number_texts: dict[str, str],
+    tables: dict[str, dict] | None = None,
+) -> tuple[str, list[dict], dict]:
+    items = [dict(item) for item in layout.get("items") or []]
+    stats = {
+        "layout_boxes": len(items),
+        "labels": {},
+        "text_lines": 0,
+        "text_lines_dropped": 0,
+        "display_formulas": 0,
+        "inline_formulas": 0,
+        "formula_failed": 0,
+        "inline_formulas_with_latex": 0,
+    }
+    for item in items:
+        label = item.get("label") or "unknown"
+        stats["labels"][label] = stats["labels"].get(label, 0) + 1
+
+    # 公式编号 -> 最近的公式（编号在公式右侧、纵向中心落在公式带内）
+    formulas_items, number_of = _map_formula_numbers(items)
+
+    # 正文行归属：rapidocr 的行中心落在哪个 text / paragraph_title 块里
+    text_blocks = [item for item in items if item.get("label") in TEXT_LABELS]
+    dropped_zones = [
+        _box_of(item)
+        for item in items
+        if item.get("label") in {"header", "footer", "number"}
+    ]
+    lines_by_block: dict[str, list[dict]] = {block["region_id"]: [] for block in text_blocks}
+    for line in text_result.get("items") or []:
+        box = _line_box(line)
+        if box is None:
+            continue
+        stats["text_lines"] += 1
+        point = _center(box)
+        if any(_inside(point, zone, expand=4.0) for zone in dropped_zones):
+            stats["text_lines_dropped"] += 1
+            continue
+        owner = None
+        owner_area = None
+        for block in text_blocks:
+            bbox = _box_of(block)
+            if _inside(point, bbox, expand=6.0):
+                area = (bbox[2] - bbox[0]) * (bbox[3] - bbox[1])
+                if owner_area is None or area < owner_area:
+                    owner, owner_area = block, area
+        if owner is None:
+            stats["text_lines_dropped"] += 1
+            continue
+        lines_by_block[owner["region_id"]].append(
+            {
+                "text": str(line.get("text") or ""),
+                "score": float(line.get("score") or 0.0),
+                "box": [round(float(v), 1) for v in box],
+            }
+        )
+
+    inline_latex: dict[str, str] = {}
+    inline_items: list[dict] = []
+    for formula in formulas_items:
+        if number_of.get(formula["region_id"]) is not None:
+            continue
+        result = formulas.get(formula["region_id"]) or {}
+        latex = _sanitize_inline_math(str(result.get("latex") or ""))
+        ok, _reason = _sanity_check_latex(latex)
+        if ok and len(latex) <= 80 and "\n" not in latex:
+            inline_latex[formula["region_id"]] = latex
+            inline_items.append(formula)
+
+    used_inline: set[str] = set()
+    blocks: list[dict] = []
+    for block in text_blocks:
+        lines = lines_by_block.get(block["region_id"]) or []
+        if not lines:
+            continue
+        ordered_lines = _order_segments(lines)
+        block_box = tuple(block.get("box") or (0.0, 0.0, 0.0, 0.0))
+        block_inlines = [
+            item for item in inline_items
+            if _inside(_center(_box_of(item)), block_box, 6.0)
+        ]
+        row_texts: list[str] = []
+        for group in _visual_rows(ordered_lines):
+            top = min(row["box"][1] for row in group)
+            bottom = max(row["box"][3] for row in group)
+            pieces: list[tuple[float, str]] = [(row["box"][0], row["text"]) for row in group]
+            for item in block_inlines:
+                rid = str(item.get("region_id"))
+                latex = inline_latex.get(rid)
+                if not latex or rid in used_inline:
+                    continue
+                fbox = _box_of(item)
+                fcy = _center(fbox)[1]
+                if not (top - 6.0 <= fcy <= bottom + 6.0):
+                    continue
+                pieces.append((fbox[0], f"${latex}$"))
+                used_inline.add(rid)
+                stats["inline_formulas_with_latex"] += 1
+            pieces.sort(key=lambda piece: piece[0])
+            row_texts.append("".join(piece[1] for piece in pieces))
+        text = _join_lines(row_texts)
+        if not text:
+            continue
+        score = round(sum(row["score"] for row in lines) / len(lines), 4) if lines else 0.0
+        is_title = block.get("label") == "paragraph_title"
+        blocks.append(
+            {
+                "region_id": block["region_id"],
+                "label": block.get("label"),
+                "type": "section_heading" if is_title else "paragraph",
+                "box": block.get("box"),
+                "engine": "rapidocr",
+                "text": text,
+                "score": score,
+                "needs_review": score < 0.75,
+                "notes": "",
+            }
+        )
+
+    for formula in formulas_items:
+        region_id = formula["region_id"]
+        fbox = _box_of(formula)
+        number = number_of.get(region_id)
+        if number is None:
+            stats["inline_formulas"] += 1
+            blocks.append(
+                {
+                    "region_id": region_id,
+                    "label": "formula",
+                    "type": "inline_formula",
+                    "box": formula.get("box"),
+                    "engine": "PP-FormulaNet_plus-M",
+                    "latex": inline_latex.get(region_id, ""),
+                    "score": formula.get("score"),
+                    "needs_review": region_id not in inline_latex,
+                    "notes": (
+                        "" if region_id in used_inline
+                        else ("行内公式已识别但未定位到正文，保留原文本" if region_id in inline_latex
+                              else "行内公式识别失败，保留原文本")
+                    ),
+                }
+            )
+            continue
+        stats["display_formulas"] += 1
+        result = formulas.get(region_id) or {}
+        latex = str(result.get("latex") or "").strip()
+        ok, reason = _sanity_check_latex(latex)
+        if not ok:
+            stats["formula_failed"] += 1
+        number_text = number_texts.get(number["region_id"], "")
+        blocks.append(
+            {
+                "region_id": region_id,
+                "label": "formula",
+                "type": "display_formula",
+                "box": formula.get("box"),
+                "number_box": number.get("box"),
+                "number_region_id": number["region_id"],
+                "engine": "PP-FormulaNet_plus-M",
+                "latex": latex,
+                "number": number_text,
+                "score": result.get("score"),
+                "ok": bool(result.get("ok")) and ok,
+                "needs_review": (not result.get("ok")) or (not ok),
+                "notes": reason,
+            }
+        )
+
+    # 表格块：T1 结果按行/列还原成 markdown 表格
+    tables = tables or {}
+    stats["tables"] = 0
+    stats["table_failed"] = 0
+    for item in items:
+        if item.get("label") != "table":
+            continue
+        region_id = str(item.get("region_id") or "")
+        result = tables.get(region_id) or {}
+        ok = bool(result.get("ok"))
+        stats["tables"] += 1
+        if not ok:
+            stats["table_failed"] += 1
+        blocks.append(
+            {
+                "region_id": region_id,
+                "label": "table",
+                "type": "table",
+                "box": item.get("box"),
+                "engine": "table-ocr (PP-OCRv6_medium_rec)",
+                "rows": result.get("rows") or 0,
+                "cols": result.get("cols") or 0,
+                "grid": result.get("grid") or [],
+                "cells": result.get("cells") or [],
+                "markdown": result.get("markdown") or "",
+                "html": result.get("html") or "",
+                "ok": ok,
+                "needs_review": not ok,
+                "notes": "" if ok else str(result.get("error") or "表格识别失败"),
+            }
+        )
+
+    blocks.sort(key=lambda block: (round(_center(_box_of(block))[1] / 10.0), _center(_box_of(block))[0]))
+    return "", blocks, stats
+
+
+def build_markdown(page: int, blocks: list[dict], stats: dict, meta: dict) -> str:
+    """只输出 PDF 页面的正文内容；引擎/耗时/生成时间等元信息写入 blocks.jsonl 与日志，不进 markdown。"""
+    del page, stats, meta  # 元信息不写入正文
+    lines: list[str] = []
+    for block in blocks:
+        if block["type"] == "section_heading":
+            lines.extend([f"## {block['text']}", ""])
+        elif block["type"] == "paragraph":
+            lines.extend([block["text"], ""])
+        elif block["type"] == "display_formula":
+            latex = block.get("latex") or ""
+            number = block.get("number") or ""
+            lines.append("$$")
+            lines.append(latex)
+            if number:
+                lines.append(f"\\tag{{{number}}}")
+            lines.append("$$")
+            lines.append("")
+        elif block["type"] == "table":
+            markdown = (block.get("markdown") or "").strip()
+            if markdown:
+                lines.extend([markdown, ""])
+            elif block.get("needs_review"):
+                lines.extend([f"<!-- 表格识别失败：{block.get('notes') or '未知原因'} -->", ""])
+        # inline_formula 不在 M1 正文里输出
+    return "\n".join(lines).rstrip() + "\n"
+
+
+def main() -> int:
+    for stream in (sys.stdout, sys.stderr):
+        try:
+            stream.reconfigure(encoding="utf-8", errors="replace")
+        except (AttributeError, ValueError):
+            pass
+    parser = argparse.ArgumentParser(description="PDF 单页 -> 结构/正文/行间公式 markdown（M1）")
+    parser.add_argument("--pdf", default=str(PDF_DEFAULT))
+    parser.add_argument("--page", type=int, default=19)
+    parser.add_argument("--dpi", type=int, default=180)
+    parser.add_argument("--out", default=str(ROOT / "outputs" / "m1"))
+    parser.add_argument("--pages-dir", default=str(ROOT / "outputs" / "pages"))
+    parser.add_argument("--force", action="store_true", help="忽略版面/公式缓存，重新检测")
+    parser.add_argument("--debug", action="store_true", help="输出调试图（版面框叠图）")
+    parser.add_argument(
+        "--formula-engine",
+        choices=sorted(FORMULA_ENGINES),
+        default="ppformulanet-plus-m",
+        help="行间公式模型：ppformulanet-plus-m（默认）或 texo",
+    )
+    parser.add_argument(
+        "--sr",
+        choices=SR_CHOICES,
+        default="none",
+        help="公式识别前的轻量超分（T0-1 实验选项，默认 none）",
+    )
+    args = parser.parse_args()
+
+    started = time.perf_counter()
+    out_dir = Path(args.out)
+    work_dir = out_dir / "work"
+    work_dir.mkdir(parents=True, exist_ok=True)
+    pages_dir = Path(args.pages_dir)
+    pdf = Path(args.pdf)
+
+    page_png = ensure_page(pdf, args.page, args.dpi, pages_dir)
+    layout = detect_layout(page_png, work_dir, force=args.force)
+    inline_info = detect_inline_formulas(page_png, layout, work_dir, args.dpi, force=args.force)
+    layout_items = layout.get("items") or []
+    _formulas, number_of = _map_formula_numbers(layout_items)
+    inline_ids = [
+        item["region_id"]
+        for item in layout_items
+        if item.get("label") == "formula" and item.get("region_id") not in number_of
+    ]
+    masked = mask_page(page_png, layout, work_dir, debug=args.debug)
+    text_result = ocr_text(masked)
+
+    items = layout_items
+    number_items = [item for item in items if item.get("label") == "formula_number" and item.get("crop")]
+    number_texts: dict[str, str] = {}
+    number_paths: dict[str, str] = {}
+    if number_items:
+        entries = [
+            {
+                "id": number["region_id"],
+                "image": number["crop"],
+                "out": str(work_dir / "number_crops" / f"{number['region_id']}.png"),
+            }
+            for number in number_items
+        ]
+        manifest = work_dir / "number_manifest.json"
+        manifest.write_text(json.dumps(entries, ensure_ascii=False, indent=2), encoding="utf-8")
+        prepared = _run_tools(
+            [
+                str(ROOT / "scripts" / "prepare_crops.py"),
+                "--manifest",
+                str(manifest),
+                "--border",
+                "24",
+                "--scale",
+                "2",
+            ]
+        )
+        number_paths = {str(row["id"]): str(row["out"]) for row in prepared.get("items") or []}
+    print(f"[m1] 公式编号识别（rapidocr，{len(number_items)} 个，已加白边放大）…", flush=True)
+    for number in number_items:
+        crop = Path(number_paths.get(number["region_id"]) or number["crop"])
+        result = ocr_number_crop(crop)
+        raw = str(result.get("text") or "").strip()
+        if not raw:
+            raw = "".join(str(item.get("text") or "") for item in result.get("items") or [])
+        number_texts[number["region_id"]] = _normalize_number(raw)
+
+    # 行间公式候选：稍后在 assemble 里按「是否有编号」判定，这里把所有公式裁剪都送去识别
+    formula_crops = [
+        {"id": item["region_id"], "image": item["crop"]}
+        for item in items
+        if item.get("label") == "formula" and item.get("crop")
+    ]
+    formula_cache = work_dir / f"{page_png.stem}.formulas.{args.formula_engine}.{args.sr}.json"
+    cached_formulas = (
+        json.loads(formula_cache.read_text(encoding="utf-8"))
+        if formula_cache.is_file() and not args.force
+        else None
+    )
+    mfd_ids = {str(item.get("region_id")) for item in items if item.get("source") == "mfd"}
+    if cached_formulas is not None and mfd_ids <= set(cached_formulas):
+        print(f"[m1] 复用公式识别结果 {formula_cache}", flush=True)
+        formulas = cached_formulas
+    else:
+        formulas = ocr_formulas(formula_crops, work_dir, engine=args.formula_engine, sr=args.sr)
+        formula_cache.write_text(json.dumps(formulas, ensure_ascii=False, indent=2), encoding="utf-8")
+
+    table_results = ocr_tables(page_png, layout, work_dir, force=args.force)
+
+    _, blocks, stats = assemble(layout, text_result, formulas, number_texts, table_results)
+    meta = {
+        "generated_at": time.strftime("%Y-%m-%d %H:%M:%S"),
+        "page": args.page,
+        "dpi": args.dpi,
+        "layout_model": "PP-DocLayout_plus-L",
+        "text_engine": "rapidocr",
+        "formula_engine": FORMULA_ENGINES[args.formula_engine]["label"],
+        "sr": args.sr,
+        "inline_model": "pix2text-mfd-1.5" if inline_info.get("added") else "",
+    }
+    markdown = build_markdown(args.page, blocks, stats, meta)
+    md_path = out_dir / f"page-{args.page:04d}.md"
+    md_path.write_text(markdown, encoding="utf-8", newline="\n")
+    blocks_path = out_dir / f"page-{args.page:04d}.blocks.jsonl"
+    with blocks_path.open("w", encoding="utf-8", newline="\n") as handle:
+        for block in blocks:
+            handle.write(json.dumps(block, ensure_ascii=False) + "\n")
+
+    elapsed = round(time.perf_counter() - started, 2)
+    summary = {
+        "ok": True,
+        "page": args.page,
+        "markdown": str(md_path),
+        "blocks": str(blocks_path),
+        "debug": str(work_dir / f"{page_png.stem}.debug.png") if args.debug else "",
+        "formula_engine": FORMULA_ENGINES[args.formula_engine]["label"],
+        "sr": args.sr,
+        "elapsed_s": elapsed,
+        "stats": stats,
+        "timings": {
+            "layout_ms": (layout.get("timings") or {}).get("infer_ms"),
+            "text_ms": text_result.get("elapsed_ms"),
+            "formula_total_ms": sum(float(v.get("elapsed_ms") or 0.0) for v in formulas.values()),
+            "inline_ms": inline_info.get("infer_ms"),
+        },
+    }
+    print(json.dumps(summary, ensure_ascii=False, indent=2))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

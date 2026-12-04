@@ -16,6 +16,7 @@ from formatdesk.tasks import JobError, JobRequest, JobResult, ResolvedTools
 
 class WorkerProcess(QObject):
     progressed = Signal(str, object)
+    logged = Signal(str)
     stopped = Signal(object, object, bool)
 
     def __init__(self, parent=None):
@@ -110,7 +111,10 @@ class WorkerProcess(QObject):
                         break
                     self.offset = stream.tell()
                     event = json.loads(line)
-                    self.progressed.emit(event["label"], event["progress"])
+                    if event.get("kind") == "log":
+                        self.logged.emit(str(event.get("text", "")))
+                    else:
+                        self.progressed.emit(event["label"], event["progress"])
         if self.exit_code is None or self.proc.state() != QProcess.ProcessState.NotRunning:
             return
         active = win32job.QueryInformationJobObject(self.handle, win32job.JobObjectBasicAccountingInformation)

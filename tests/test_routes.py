@@ -210,25 +210,20 @@ def test_r5_without_xelatex_publishes_a_portable_document(tmp_path):
     assert (moved / unquote(src)).read_bytes() == expected
 
 
-MODEL_DIR = Path(r"F:\python313\Lib\site-packages\rapidocr\models")
-
-
 def test_r4_small_pdf_preserves_native_content_scan_bytes_and_blank_page(tmp_path):
-    import pymupdf
-
     source = FIXTURES / "pdf-small.pdf"
     stage = make_stage(tmp_path)
-    result = run_job(JobRequest(source, "R4", stage), ResolvedTools(ocr_model_dir=MODEL_DIR), lambda *_: None)
+    result = run_job(JobRequest(source, "R4", stage), ResolvedTools(ocr_model_dir=r4_models()), lambda *_: None)
     text = result.staged_main.read_text(encoding="utf-8")
     assert "这是可选取的原生正文" in text
     assert "".join(text.split()).count("已识别扫描正文") == 2
     assert "<!-- page 4 blank -->" in text
-    with pymupdf.open(source) as doc:
-        xref = doc[1].get_image_info(xrefs=True)[0]["xref"]
-        original = doc.extract_image(xref)["image"]
     paths = {p.name: p.read_bytes() for p in (result.staged_main.parent / "images").iterdir()}
-    assert len(paths) == 3 and original in paths.values()
+    # Only the native page's embedded figure is kept; a scanned page's whole-page
+    # bitmap is not written to the Markdown.
+    assert len(paths) == 1 and next(iter(paths)).startswith("page-1-image-1")
     assert all(f"images/{name}" in text for name in paths)
+    assert "第 2 页图" not in text and "第 3 页图" not in text
 
 
 def test_r4_small_text_needs_no_ocr_and_first_scan_reports_missing_model(tmp_path):
@@ -249,14 +244,16 @@ def test_r4_small_text_needs_no_ocr_and_first_scan_reports_missing_model(tmp_pat
 def check_321(tmp_path, folder, scan_count):
     source = Path(f"验证/PDF转Markdown/{folder}/mixed_321.pdf").resolve()
     stage = make_stage(tmp_path)
-    result = run_job(JobRequest(source, "R4", stage), ResolvedTools(ocr_model_dir=MODEL_DIR), lambda *_: None)
+    result = run_job(JobRequest(source, "R4", stage), ResolvedTools(ocr_model_dir=r4_models()), lambda *_: None)
     markdown = result.staged_main.read_text(encoding="utf-8")
     markers = re.findall(r"<!-- page (\d+) (native|ocr) -->", markdown)
     assert [int(index) for index, _ in markers] == list(range(1, 322))
     assert sum(mode == "ocr" for _, mode in markers) == scan_count
     compact = re.sub(r"\s+", "", markdown)
     assert all(f"PROBE{page:03}" in compact for page in (1, 299, 300, 301, 321))
-    assert len(list((result.staged_main.parent / "images").glob("*.png"))) == scan_count
+    # Scanned pages no longer carry a whole-page bitmap reference.
+    referenced = {int(page) for page in re.findall(r"!\[第 (\d+) 页图", markdown)}
+    assert not referenced & {int(index) for index, mode in markers if mode == "ocr"}
 
 
 def test_r4_mixed321_preserves_order_and_last_page(tmp_path):
@@ -265,3 +262,61 @@ def test_r4_mixed321_preserves_order_and_last_page(tmp_path):
 
 def test_r4_scans321_preserves_order_and_last_page(tmp_path):
     check_321(tmp_path, "run-321-all-scan", 321)
+
+
+def test_r4_page_range_converts_only_selected_pages(tmp_path):
+    from formatdesk.pdf_markdown import default_model_dir
+
+    models = default_model_dir()
+    if models is None or not models.is_dir():
+        import rapidocr
+
+        models = Path(rapidocr.__file__).parent / "models"
+    source = FIXTURES / "pdf-small.pdf"
+    output = tmp_path / "结果"
+    output.mkdir()
+    stage = make_stage(output)
+    result = run_job(JobRequest(source, "R4", stage, page_range=((1, 1),)),
+                     ResolvedTools(ocr_model_dir=models), lambda *_: None)
+    assert result.staged_main.name == "pdf-small-p1.md"
+    text = result.staged_main.read_text(encoding="utf-8")
+    assert re.findall(r"<!-- page (\d+) (native|ocr|blank) -->", text) == [("1", "native")]
+    assert "这是可选取的原生正文" in text
+    final = publish_result(output, stage, source.stem + "-p1", result)
+    assert final.relative_to(output) == Path("pdf-small-p1") / "pdf-small-p1.md"
+
+    stage = make_stage(output)
+    result = run_job(JobRequest(source, "R4", stage, page_range=((2, 2),)),
+                     ResolvedTools(ocr_model_dir=models), lambda *_: None)
+    text = result.staged_main.read_text(encoding="utf-8")
+    assert re.findall(r"<!-- page (\d+) (native|ocr|blank) -->", text) == [("2", "ocr")]
+    assert "已识别扫描正文" in text
+    assert not [line for line in text.splitlines() if line.startswith("![")]
+
+
+def test_r4_page_range_outside_the_document_is_an_input_error(tmp_path):
+    with pytest.raises(JobError, match="超出 PDF 页数") as error:
+        run_job(JobRequest(FIXTURES / "pdf-small.pdf", "R4", make_stage(tmp_path), page_range=((1, 9),)),
+                ResolvedTools(), lambda *_: None)
+    assert error.value.kind == "input"
+
+
+def r4_models():
+    from formatdesk.pdf_markdown import default_model_dir
+
+    models = default_model_dir()
+    if models is None or not models.is_dir():
+        import rapidocr
+
+        models = Path(rapidocr.__file__).parent / "models"
+    return models
+
+
+def test_r4_plain_text_writes_no_formula_manifest(tmp_path):
+    from formatdesk.pdf_markdown import pdf_to_markdown
+
+    target = tmp_path / "结果" / "plain.md"
+    target.parent.mkdir()
+    pdf_to_markdown(FIXTURES / "pdf-small.pdf", target, r4_models(), lambda *_: None)
+    assert not (target.parent / "formulas.json").exists()
+    assert target.read_text(encoding="utf-8").startswith("<!-- page 1 native -->")

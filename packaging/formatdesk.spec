@@ -18,15 +18,21 @@ datas += [(str(ocr / "models" / name), "rapidocr/models") for name in (
 )]
 datas += copy_metadata("rapidocr")
 datas.append((str(app_icon), "assets"))
-datas.append((str(src / "formatdesk" / "formula_engine.py"), "."))
 datas += [(str(root / "packaging" / name), "licenses/epub2pdf") for name in ("LICENSE", "THIRD_PARTY_NOTICES.md")]
+# pikepdf's Windows wheel keeps qpdf/msvcp DLLs in a sibling `pikepdf.libs`
+# directory and `pikepdf/__init__.py` registers it through add_dll_directory()
+# relative to the package's parent. PyInstaller does not collect that sibling
+# directory, so _core.pyd fails with "DLL load failed"; copy the DLLs to the
+# same relative place in the bundle (_internal/pikepdf.libs).
+pikepdf_libs = Path(find_spec("pikepdf").origin).parent.parent / "pikepdf.libs"
+binaries = [(str(item), "pikepdf.libs") for item in pikepdf_libs.glob("*.dll")] if pikepdf_libs.is_dir() else []
 excluded = [
     "PyQt6", "PyQt5", "PySide2", "tkinter", "torch", "torchvision", "paddle", "paddleocr",
     "tensorflow", "keras", "matplotlib", "IPython", "notebook", "jupyter", "sympy", "scipy",
     "pandas", "pytest", "transformers", "accelerate", "gradio", "huggingface_hub",
     "PySide6.QtWebEngineCore", "PySide6.QtWebEngineWidgets", "PySide6.QtWebEngineQuick",
 ]
-a = Analysis([str(src / "formatdesk" / "main.py")], pathex=[str(src)], binaries=[], datas=datas,
+a = Analysis([str(src / "formatdesk" / "main.py")], pathex=[str(src)], binaries=binaries, datas=datas,
              hiddenimports=["rapidocr.main", "onnxruntime", "pymupdf"], excludes=excluded)
 # The OCR input is a PNG from PyMuPDF. OpenCV's separately loaded video I/O
 # backend is never used by that path.
