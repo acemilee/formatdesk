@@ -2,6 +2,8 @@
 
 ## 当前状态（2026-12-04 · v0.1.2 候选 #02 + 精修档 MFD 行内公式回填 · 已重打本机分发版）
 
+> **本机接管（2026-12-05）**：handover-827cca1 的源码已同步并通过本机验证（提交 `349fb86`、`91368fe`）；旧公式图片链路已删除。OCR 支持已部署到 `%LOCALAPPDATA%\FormatDesk\ocr-support`，`find_ocr_workspace()` 自动发现，不再依赖 `F:\formatdesk`。本机分发 EXE：`build/package/v0.1.2-04/dist/FormatDesk/FormatDesk.exe`（13,929,406 B，SHA-256 `C3BB510A...679D5`）。下文 `F:\formatdesk` 路径是 handover 来源机器的历史记录。
+
 - **代码基线**：`main` 上 `c3f33bd`「精修档接入 MFD 行内公式检测」，远端 `https://github.com/acemilee/formatdesk.git`。tag `v0.1.2` 指向旧快照；本轮改动未打新 tag。
 - **本机分发版**：`F:\formatdesk\FormatDesk.exe` 13,222,954 B，SHA-256 `795F733236839BAF74DA689E9B88507FE2F2558DDD2F0B4A058BC89807D81835`（PyInstaller 6.22.3，`_internal` 460 文件）。旧版 `FormatDesk.exe.prev` / `_internal.prev` 保留，可回退。构建/测试命令见 `dependencies/BUILD.md`。
 - **五条路线**：R1 EPUB→MD、R2 MD→PDF（Pandoc+XeLaTeX+ctex）、R3 EPUB→PDF（Edge）、R4 PDF→MD、R5 Word→MD。R4 仅两档：**速读**（生产默认，扫描页 RapidOCR 150 dpi）与**精修**（外部 OCR 链路）。三档下拉中的“自定义”暂无独立实现。
