@@ -1,23 +1,23 @@
 # HANDOFF
 
-## 当前状态（2026-12-04 · v0.1.2 候选 #02 + 精修档 MFD 行内公式回填 · 已重打本机分发版）
+## 当前状态（2026-12-05 · v0.1.3 精修 OCR 发行版）
 
-> **本机接管（2026-12-05）**：handover-827cca1 的源码已同步并通过本机验证（提交 `349fb86`、`91368fe`）；旧公式图片链路已删除。OCR 支持已部署到 `%LOCALAPPDATA%\FormatDesk\ocr-support`，`find_ocr_workspace()` 自动发现，不再依赖 `F:\formatdesk`。本机分发 EXE：`build/package/v0.1.2-04/dist/FormatDesk/FormatDesk.exe`（13,929,406 B，SHA-256 `C3BB510A...679D5`）。下文 `F:\formatdesk` 路径是 handover 来源机器的历史记录。
+> **本机接管（2026-12-05）**：handover-827cca1 的源码已同步并通过本机验证；旧公式图片链路已删除。OCR 支持已部署到 `%LOCALAPPDATA%\FormatDesk\ocr-support`，`find_ocr_workspace()` 自动发现，不再依赖 `F:\formatdesk`。v0.1.3 分发 EXE：`build/package/v0.1.3-01/dist/FormatDesk/FormatDesk.exe`（13,929,408 B，SHA-256 `200C96F7...E99D`）；安装包 `build/installer/FormatDesk-0.1.3-setup.exe`（130,529,362 B，SHA-256 `BAC60818...242D`）。下文 `F:\formatdesk` 路径是 handover 来源机器的历史记录。
 
-- **代码基线**：`main` 上 `c3f33bd`「精修档接入 MFD 行内公式检测」，远端 `https://github.com/acemilee/formatdesk.git`。tag `v0.1.2` 指向旧快照；本轮改动未打新 tag。
-- **本机分发版**：`F:\formatdesk\FormatDesk.exe` 13,222,954 B，SHA-256 `795F733236839BAF74DA689E9B88507FE2F2558DDD2F0B4A058BC89807D81835`（PyInstaller 6.22.3，`_internal` 460 文件）。旧版 `FormatDesk.exe.prev` / `_internal.prev` 保留，可回退。构建/测试命令见 `dependencies/BUILD.md`。
+- **代码基线**：`main` 已包含 handover-827cca1 的精修 OCR 架构与自动发现修复，`tag v0.1.3` 指向本次发行提交；远端 `https://github.com/acemilee/formatdesk.git`。
+- **本机分发版**：`build/package/v0.1.3-01/dist/FormatDesk/FormatDesk.exe` 13,929,408 B，SHA-256 `200C96F7CDFCD7C087FF7D7AB8537BCEC79892FDE224FE7F6B6960053CA9E99D`（PyInstaller 6.20.0，`_internal` 397 文件，约 389 MB；不含公式模型）。v0.1.2-04 构建保留作回退。构建/测试命令见 `dependencies/BUILD.md`。
 - **五条路线**：R1 EPUB→MD、R2 MD→PDF（Pandoc+XeLaTeX+ctex）、R3 EPUB→PDF（Edge）、R4 PDF→MD、R5 Word→MD。R4 仅两档：**速读**（生产默认，扫描页 RapidOCR 150 dpi）与**精修**（外部 OCR 链路）。三档下拉中的“自定义”暂无独立实现。
 - **页码**：仅 R4，`15-25`/`3,5,7-9`/`1-`/`-25`，留空全书；子集产物带 `-p15-25` 后缀（单页 `-p19`，多段 `-p3-5_7-9`）。
 - **进度与日志**：按页内阶段推进（渲染→版面→涂白→正文→编号→公式→表格→完成）；“显示日志”默认隐藏，点开显示 `[m1]` 链路日志。
-- **精修链路**：`src/formatdesk/refine.py` 外部调用 OCR 工作区 `scripts/pdf_page_m1.py`：180 dpi → PP-DocLayout_plus-L → **MFD 行内公式检测（仅 embedding，过滤/去重）** → 涂白行间与行内公式 → RapidOCR 正文 → 编号 OCR → PP-FormulaNet_plus-M（+espcn_x3）→ 组装，行内公式按视觉行回填 `$latex$`。工作区自动查找：设置 → `FORMATDESK_OCR_WORKSPACE` → 程序目录旁 `ocr-support`/`OCR_test`，全部留空可跑；缺失时精修就地「待就绪」。
-- **OCR 支持目录**（不随安装包，本机 `F:\formatdesk\ocr-support`，约 2.3 GB）：`scripts/`、`src/ocr_hub/`、`envs/{tools,paddle,rapidocr}`、`models/{paddlex,pix2text-mfd-1.5,sr}`。版本受控部分在 `packaging/ocr_chain/`，重建见 `dependencies/bootstrap-ocr-support.ps1`。**新机器接管先读 [NEW-MACHINE.md](NEW-MACHINE.md)**。
+- **精修链路**：`src/formatdesk/refine.py` 外部调用 OCR 工作区 `scripts/pdf_page_m1.py`：180 dpi → PP-DocLayout_plus-L → **MFD 行内公式检测（仅 embedding，过滤/去重）** → 涂白行间与行内公式 → RapidOCR 正文 → 编号 OCR → PP-FormulaNet_plus-M（+espcn_x3）→ 组装，行内公式按视觉行回填 `$latex$`。工作区自动查找：设置 → `FORMATDESK_OCR_WORKSPACE`/`FORMATDESK_OCR_SUPPORT` → 程序目录旁或 `%LOCALAPPDATA%\FormatDesk` 下的 `ocr-support`/`OCR_test`，全部留空可自动发现；缺失时精修就地「待就绪」。
+- **OCR 支持目录**（不随安装包，本机 `%LOCALAPPDATA%\FormatDesk\ocr-support`，约 2.3 GB）：`scripts/`、`src/ocr_hub/`、`envs/{tools,paddle,rapidocr}`、`models/{paddlex,pix2text-mfd-1.5,sr}`。版本受控部分在 `packaging/ocr_chain/`，重建见 `dependencies/bootstrap-ocr-support.ps1`。**新机器接管先读 [NEW-MACHINE.md](NEW-MACHINE.md)**。
 - **已删除（2026-12-04）**：含图版、应用内公式替换（R4T）、公式裁图、Paddle 单进程后端及「打开含图版/识别公式/公式裁图」控件；`src/formatdesk/formulas.py`、`formula_engine.py` 及相关测试已移除。
 - **输出策略**：扫描页只输出识别文本，不输出整页位图；文字页正文插图仍导出；精修行内公式在检出且识别通过时回填，未检出者保持原文。
 
 ## 验收与已知边界
 
 - **第 19 页精修实测**（对照 `F:\formatdesk\output\p019_ppformulanet-plus-m.md`，人工复核 100%）：冻结 `--worker` 68.5 s、1,816 B；`ε_r` → `(\varepsilon_{r})`；`$P_{\mathbf{r}}$`/`$P_{\mathbf{i}}$` 回填；7 个行间公式与 `\tag{1.5}–(1.11)` 保留。速读同页 3.11 s/62 B。
-- **边界**：版面与 MFD 都未检出的行内符号仍丢失（括号内单字符、纯符号）；MFD 对行间是块级合并，只取 embedding；公式识别仍有错下标（如 `P_r→P_t`）；表格仅 T1 有线框规则表；页眉页脚只标记不剔除、跨页段落不合并；图中公式/表格内公式不处理；整书精修 30–60 分钟量级；R5 冻结版未验；NSIS 未重打。
+- **边界**：版面与 MFD 都未检出的行内符号仍丢失（括号内单字符、纯符号）；MFD 对行间是块级合并，只取 embedding；公式识别仍有错下标（如 `P_r→P_t`）；表格仅 T1 有线框规则表；页眉页脚只标记不剔除、跨页段落不合并；图中公式/表格内公式不处理；整书精修 30–60 分钟量级；R5 冻结版未验；v0.1.3 安装包已重打。
 - **许可**：整包 AGPL-3.0-or-later（EbookLib + PyMuPDF）；`packaging/THIRD_PARTY_NOTICES.md` 仍漏列 PyMuPDF/RapidOCR/onnxruntime/OpenCV/numpy 等，对外分发前补齐。MFD 模型卡 MIT，但权重派生自 AGPL-3.0 上游，需复核。
 - **冻结基线（历史）**：`docs/基线-第15-25页-2026-12-04.md` 记录的是“R4 正文 OCR + 可选公式层 + R4T”旧架构的五维指标（11 页 31.1 s 仅 OCR；31/39/40.9 s 等）。其中公式层/R4T 已删除，该目录 `build/qa/baseline-current/` 保留作历史对照，**不得覆盖**；速读正文部分仍可作回归参考。
 

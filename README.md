@@ -12,7 +12,7 @@ Windows 桌面文档转换工具，统一处理五条路线：
 
 ## 当前版本
 
-`v0.1.2` 是公式图片替换候选版（整书 33 页 51 式，端到端正确 16 条=31.4%，未达 95% 门槛，因此是候选版、不是质量通过版）。本机后续改动已移除含图版/应用内公式替换/R4T，新增页码选择、识别档位（速读/精修）与精修档（外部 OCR 链路 + MFD 行内公式检测）；当前状态与哈希见 [docs/HANDOFF.md](docs/HANDOFF.md)。
+`v0.1.3` 是精修 OCR 发行版：在 `v0.1.2` 公式候选版基础上，接入精修档（外部 OCR 链路 + MFD 行内公式检测）、页码范围与本机 OCR 工作区自动发现。公式质量仍沿用 `v0.1.2` 的候选验收（整书 33 页 51 式，端到端正确 16 条=31.4%，未达 95% 门槛），因此是候选版、不是质量通过版；当前状态与哈希见 [docs/HANDOFF.md](docs/HANDOFF.md)。
 
 详细状态、已知限制和下一轮计划见 [docs/HANDOFF.md](docs/HANDOFF.md)、[docs/验收记录.md](docs/验收记录.md) 和 [docs/v0.1.2-公式逐式验收.md](docs/v0.1.2-公式逐式验收.md)。
 
@@ -20,7 +20,7 @@ Windows 桌面文档转换工具，统一处理五条路线：
 
 ## 安装版
 
-从 [Releases](https://github.com/acemilee/formatdesk/releases) 下载 `FormatDesk-0.1.2-setup.exe`（约 506 MB），双击安装。安装程序按当前用户安装，不需要管理员权限。安装包不内置公式模型，精修档使用本机 OCR 工作区，详见 [docs/HANDOFF.md](docs/HANDOFF.md#复验入口)。
+从 [Releases](https://github.com/acemilee/formatdesk/releases) 下载 `FormatDesk-0.1.3-setup.exe`（约 125 MiB，安装后约 390 MB），双击安装。安装程序按当前用户安装，不需要管理员权限。安装包不内置 Paddle 公式模型；精修档使用本机 OCR 工作区（脚本、环境与模型约 2.3 GB，自动查找 `%LOCALAPPDATA%\FormatDesk\ocr-support`），详见 [docs/HANDOFF.md](docs/HANDOFF.md#复验入口)。
 
 ## 从源码运行
 
