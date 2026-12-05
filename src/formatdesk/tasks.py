@@ -86,18 +86,34 @@ def page_numbers(ranges: tuple[tuple[int, int], ...] | None, page_count: int) ->
     return [number for start, end in ranges for number in range(start, end + 1)]
 
 
+def _user_data_roots() -> list[Path]:
+    """按 Windows 规范存放用户级数据的根目录（不随安装目录迁移）。"""
+    roots: list[Path] = []
+    local = os.environ.get("LOCALAPPDATA", "").strip()
+    roaming = os.environ.get("APPDATA", "").strip()
+    if local:
+        roots.append(Path(local) / "FormatDesk")
+    if roaming:
+        roots.append(Path(roaming) / "FormatDesk")
+    if not roots:
+        roots.append(Path.home() / "FormatDesk")
+    return roots
+
+
 def _workspace_roots() -> list[Path]:
-    """应用、仓库与工作区根目录（用于自动查找 ocr-support / OCR_test）。"""
+    """应用、仓库与用户数据根目录（用于自动查找 ocr-support / OCR_test）。"""
     if getattr(sys, "frozen", False):
-        return [Path(sys.executable).resolve().parent]
+        return [Path(sys.executable).resolve().parent, *_user_data_roots()]
     repo = Path(__file__).resolve().parents[2]
-    return [repo, repo.parent]
+    return [repo, repo.parent, *_user_data_roots()]
 
 
 def find_ocr_workspace(configured: str = "", roots: list[Path] | None = None) -> Path | None:
     """查找 OCR 工作区（精修档用）：设置值 → 环境变量 → 各级根目录下的 ocr-support/OCR_test。
 
-    工作区需同时具备 ``scripts/pdf_page_m1.py`` 与 ``envs/tools/Scripts/python.exe``。
+    标准位置是 ``%LOCALAPPDATA%\\FormatDesk\\ocr-support``；也兼容项目根目录、
+    EXE 同目录以及 ``OCR_test`` 旧目录。工作区需同时具备
+    ``scripts/pdf_page_m1.py`` 与 ``envs/tools/Scripts/python.exe``。
     """
     def usable(path: Path) -> Path | None:
         if (path / "scripts" / "pdf_page_m1.py").is_file() and (
@@ -108,9 +124,10 @@ def find_ocr_workspace(configured: str = "", roots: list[Path] | None = None) ->
     candidates: list[Path] = []
     if configured.strip():
         candidates.append(Path(configured).expanduser())
-    env = os.environ.get("FORMATDESK_OCR_WORKSPACE", "").strip()
-    if env:
-        candidates.append(Path(env).expanduser())
+    for name in ("FORMATDESK_OCR_WORKSPACE", "FORMATDESK_OCR_SUPPORT"):
+        env = os.environ.get(name, "").strip()
+        if env:
+            candidates.append(Path(env).expanduser())
     for root in roots if roots is not None else _workspace_roots():
         candidates.append(root / "ocr-support")
         candidates.append(root / "OCR_test")
