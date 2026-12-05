@@ -5,10 +5,9 @@ import sys
 from pathlib import Path
 
 from PySide6.QtCore import QSize, Qt, QTimer
-from PySide6.QtGui import QColor, QPalette
 from PySide6.QtWidgets import (
     QAbstractItemView, QCheckBox, QDialog, QDialogButtonBox, QFileDialog, QFormLayout, QFrame, QHeaderView, QHBoxLayout, QLabel, QLineEdit,
-    QMainWindow, QMessageBox, QProgressBar, QPushButton, QScrollArea, QSizePolicy, QTableWidget,
+    QMainWindow, QMessageBox, QPlainTextEdit, QProgressBar, QPushButton, QScrollArea, QSizePolicy, QTableWidget,
     QTableWidgetItem, QVBoxLayout, QWidget, QComboBox,
 )
 
@@ -16,14 +15,19 @@ from formatdesk import settings
 from formatdesk.pdf_markdown import default_model_dir
 from formatdesk.process import WorkerProcess
 from formatdesk.resources import local_path
-from formatdesk.tasks import JobError, JobRequest, Queue, ROUTE_NAMES, ResolvedTools, UNFINISHED, make_stage, publish_result
+from formatdesk.tasks import (
+    find_ocr_workspace,
+    JobError, JobRequest, OCR_MODES, Queue, ROUTE_NAMES, ResolvedTools, UNFINISHED, make_stage, page_range_suffix,
+    parse_page_range, publish_result, resolve_page_ranges,
+)
 from formatdesk.ui.drop_zone import DropZone
 from formatdesk.ui.shell import open_directory, open_file
 from formatdesk.ui.style import STYLE, icon
 
 
 TOOL_FIELDS = {
-    "pandoc_path": "Pandoc", "xelatex_path": "XeLaTeX", "edge_path": "Microsoft Edge", "ocr_model_dir": "OCR 模型目录",
+    "pandoc_path": "Pandoc", "xelatex_path": "XeLaTeX", "edge_path": "Microsoft Edge", "ocr_model_dir": "OCR 模型",
+    "ocr_workspace": "OCR 工作区",
 }
 
 
@@ -79,6 +83,7 @@ class MainWindow(QMainWindow):
         self.output = self.config["output_dir"]
         self.worker = WorkerProcess(self)
         self.worker.progressed.connect(self.on_progress)
+        self.worker.logged.connect(self.on_log)
         self.worker.stopped.connect(self.on_stopped)
 
         desk = QWidget()
@@ -114,10 +119,6 @@ class MainWindow(QMainWindow):
         self.count = label("0 项", "muted")
         queue_header.addWidget(self.count)
         queue_header.addStretch()
-        resume = button("打开含图版", "resumeFormula")
-        resume.setToolTip("打开第一步生成的 Markdown，继续识别公式为 LaTeX")
-        resume.clicked.connect(self.open_image_edition)
-        queue_header.addWidget(resume)
         add = button("添加文件", "addButton", "add")
         add.clicked.connect(self.choose_files)
         queue_header.addWidget(add)
@@ -146,6 +147,20 @@ class MainWindow(QMainWindow):
         self.progress = QProgressBar()
         self.progress.setAccessibleName("当前转换进度")
         left.addWidget(self.progress)
+        log_row = QHBoxLayout()
+        log_row.addStretch()
+        self.log_toggle = button("显示日志", "logButton")
+        self.log_toggle.clicked.connect(self.toggle_log)
+        log_row.addWidget(self.log_toggle)
+        left.addLayout(log_row)
+        self.log_view = QPlainTextEdit()
+        self.log_view.setObjectName("logView")
+        self.log_view.setAccessibleName("转换日志")
+        self.log_view.setReadOnly(True)
+        self.log_view.setMaximumBlockCount(500)
+        self.log_view.setMaximumHeight(132)
+        self.log_view.setVisible(False)
+        left.addWidget(self.log_view)
         batch_actions = QHBoxLayout()
         batch_actions.setSpacing(8)
         self.cancel_current_button = button("取消当前转换", "cancelCurrentButton")
@@ -206,20 +221,23 @@ class MainWindow(QMainWindow):
         self.toc.setObjectName("tocCheck")
         self.toc.toggled.connect(self.change_options)
         detail.addWidget(self.toc)
-        self.formula_images = QCheckBox("保留原位公式裁图")
-        palette = self.formula_images.palette()
-        for role, color in ((QPalette.ColorRole.WindowText, "#191a1b"),
-                            (QPalette.ColorRole.Highlight, "#454c50"),
-                            (QPalette.ColorRole.Base, "#ffffff"),
-                            (QPalette.ColorRole.Text, "#191a1b")):
-            palette.setColor(role, QColor(color))
-        self.formula_images.setPalette(palette)
-        self.formula_images.setToolTip("扫描 PDF 第一步：生成含图版，可稍后识别为 LaTeX")
-        self.formula_images.toggled.connect(self.change_options)
-        detail.addWidget(self.formula_images)
-        self.enhance = button("识别公式为 LaTeX", "enhanceFormula")
-        self.enhance.clicked.connect(lambda: self.add_edition(self.selected_row().final))
-        detail.addWidget(self.enhance)
+        self.page_range_label = label("页码范围", "muted")
+        detail.addWidget(self.page_range_label)
+        self.page_range = QLineEdit()
+        self.page_range.setObjectName("pageRangeEdit")
+        self.page_range.setAccessibleName("页码范围")
+        self.page_range.setPlaceholderText("15-25")
+        self.page_range.setToolTip("只转换选中的页，留空为全书")
+        self.page_range.editingFinished.connect(self.change_options)
+        detail.addWidget(self.page_range)
+        self.ocr_mode_label = label("识别档位", "muted")
+        detail.addWidget(self.ocr_mode_label)
+        self.ocr_mode = QComboBox()
+        self.ocr_mode.setObjectName("ocrModeCombo")
+        self.ocr_mode.setAccessibleName("识别档位")
+        self.ocr_mode.addItems(OCR_MODES)
+        self.ocr_mode.currentIndexChanged.connect(self.change_options)
+        detail.addWidget(self.ocr_mode)
         self.info = label("", "muted")
         self.info.setWordWrap(True)
         detail.addWidget(self.info)
@@ -272,11 +290,11 @@ class MainWindow(QMainWindow):
         self.start = button("开始转换", "startButton", "start")
         self.start.clicked.connect(self.take_primary_action)
         right.addWidget(self.start)
-        focus_order = [self.start, drop, add, resume, self.table, self.target, self.page_size, self.toc,
-                       self.formula_images, self.enhance,
+        focus_order = [self.start, drop, add, self.table, self.target, self.page_size, self.toc,
+                       self.page_range, self.ocr_mode,
                        *self.tool_actions.values(), self.change_output_button, self.open_result, self.open_folder,
-                       self.cancel_button, self.retry_button, self.cancel_current_button, self.cancel_batch_button,
-                       self.path_text, out, tool_button]
+                       self.cancel_button, self.retry_button, self.log_toggle, self.cancel_current_button,
+                       self.cancel_batch_button, self.path_text, out, tool_button]
         for current, following in zip(focus_order, focus_order[1:]):
             self.setTabOrder(current, following)
         self.show_selection()
@@ -352,27 +370,17 @@ class MainWindow(QMainWindow):
 
     def change_options(self):
         row = self.selected_row()
-        if row:
-            row.page_size = self.page_size.currentData()
-            row.toc = self.toc.isChecked()
-            row.formula_images = self.formula_images.isChecked() and row.route == "R4"
-
-    def open_image_edition(self):
-        filename, _ = QFileDialog.getOpenFileName(self, "选择含图版 Markdown", "", "Markdown (*.md)")
-        if filename:
-            self.add_edition(Path(filename))
-
-    def add_edition(self, path):
-        if not (path.parent / "formulas.json").is_file():
-            self.notice.setText("请选择由“保留原位公式裁图”生成的含图版 Markdown。")
+        if not row:
             return
-        row = self.queue.add(path, formula_edition=True)
-        if row is None:
-            self.notice.setText("这份含图版已在队列中")
-            return
-        self.check_ready(row)
-        self.refresh()
-        self.table.selectRow(len(self.rows)-1)
+        row.page_size = self.page_size.currentData()
+        row.toc = self.toc.isChecked()
+        row.page_range = self.page_range.text().strip()
+        row.page_ranges = None
+        if row.route == "R4":
+            row.ocr_mode = self.ocr_mode.currentText()
+        if row.status in ("待转换", "待就绪"):
+            self.check_ready(row)
+            self.refresh()
 
     def refresh(self):
         old = self.table.currentRow()
@@ -426,17 +434,26 @@ class MainWindow(QMainWindow):
         self.toc.setVisible(bool(row and row.route == "R2"))
         self.page_size.setEnabled(editable)
         self.toc.setEnabled(editable)
-        self.formula_images.blockSignals(True)
-        self.formula_images.setChecked(bool(row and row.formula_images))
-        self.formula_images.blockSignals(False)
-        self.formula_images.setVisible(bool(row and row.route == "R4"))
-        self.formula_images.setEnabled(editable)
-        self.enhance.setVisible(bool(row and row.final and row.formula_images))
+        is_r4 = bool(row and row.route == "R4")
+        self.page_range.blockSignals(True)
+        self.page_range.setText(row.page_range if row else "")
+        self.page_range.blockSignals(False)
+        self.page_range.setVisible(is_r4)
+        self.page_range.setEnabled(editable)
+        self.page_range_label.setVisible(is_r4)
+        self.ocr_mode.blockSignals(True)
+        self.ocr_mode.setCurrentText(row.ocr_mode if row and row.ocr_mode in OCR_MODES else "速读")
+        self.ocr_mode.blockSignals(False)
+        self.ocr_mode.setVisible(is_r4)
+        self.ocr_mode.setEnabled(editable)
+        self.ocr_mode_label.setVisible(is_r4)
         info = row.message if row else ""
         missing = self.missing_tools(row) if row and row.status == "待就绪" else []
         if row and row.status == "失败":
             if row.error_kind == "dependency":
-                if row.route == "R4" and row.error_page is not None:
+                if row.route == "R4" and row.ocr_mode == "精修":
+                    missing = ["ocr_workspace"]
+                elif row.route == "R4":
                     missing = ["ocr_model_dir"]
                 elif row.route in ("R3", "R5"):
                     missing = ["edge_path" if row.route == "R3" else "pandoc_path"]
@@ -496,6 +513,9 @@ class MainWindow(QMainWindow):
             missing.append("xelatex_path")
         if row.route == "R3" and not self.tools.edge:
             missing.append("edge_path")
+        if row.route == "R4" and row.ocr_mode == "精修":
+            if not (self.tools.ocr_workspace and Path(self.tools.ocr_workspace).is_dir()):
+                missing.append("ocr_workspace")
         return missing
 
     def check_ready(self, row):
@@ -525,10 +545,9 @@ class MainWindow(QMainWindow):
             model_dir = Path(raw_models)
         else:
             model_dir = default_model_dir()
-        py = self.config["paddle_python"] or shutil.which("python") or r"F:\python313\python.exe"
-        model_root = self.config["formula_models"] or str(Path(sys.executable).parent / "formula-models")
+        workspace = find_ocr_workspace(self.config.get("ocr_workspace", ""))
         return ResolvedTools(pandoc=pandoc, xelatex=xelatex, edge=edge, ocr_model_dir=model_dir,
-                             paddle_python=Path(py), formula_models=Path(model_root))
+                             ocr_workspace=workspace)
 
     def edit_tools(self, focus_field=None):
         dialog = QDialog(self)
@@ -543,8 +562,7 @@ class MainWindow(QMainWindow):
             ("xelatex_path", "XeLaTeX 程序"),
             ("edge_path", "Microsoft Edge 程序"),
             ("ocr_model_dir", "OCR 模型目录"),
-            ("paddle_python", "公式识别 Python"),
-            ("formula_models", "公式模型目录"),
+            ("ocr_workspace", "OCR 工作区目录"),
         ):
             field = QLineEdit(self.config[key])
             field.setObjectName(key)
@@ -617,11 +635,39 @@ class MainWindow(QMainWindow):
         if row and row.final:
             self.notice.setText("" if open_directory(str(row.final.parent)) else "无法打开结果所在文件夹。")
 
+    def resolve_row_page_range(self, row):
+        text = row.page_range.strip()
+        if not text:
+            return None
+        ranges = parse_page_range(text)
+        import pymupdf
+
+        try:
+            with pymupdf.open(row.source) as document:
+                count = document.page_count
+        except (RuntimeError, ValueError) as exc:
+            raise ValueError("无法读取 PDF 页数，请检查文件后重试。") from exc
+        return resolve_page_ranges(ranges, count)
+
     def start_conversion(self):
         if self.batch or not self.output:
             return
+        self.change_options()
         for row in self.rows:
             self.check_ready(row)
+        invalid = False
+        for row in self.ready_rows():
+            if row.route != "R4":
+                continue
+            try:
+                row.page_ranges = self.resolve_row_page_range(row)
+            except ValueError as exc:
+                row.page_ranges = None
+                row.message = str(exc)
+                invalid = True
+        if invalid:
+            self.refresh()
+            return
         self.batch = self.ready_rows()
         if not self.batch:
             self.refresh()
@@ -661,13 +707,17 @@ class MainWindow(QMainWindow):
             row.status = "转换中"
             row.message = "正在启动工作进程"
             self.refresh()
+            self.log_view.clear()
+            self.log_view.setVisible(False)
+            self.log_toggle.setText("显示日志")
             self.worker.start(JobRequest(row.source, row.route, self.stage, row.toc, row.page_size,
-                                         row.formula_images), self.batch_tools)
+                                         row.page_ranges, row.ocr_mode), self.batch_tools)
         except Exception as exc:
             self.on_stopped(None, exc, False)
 
     def show_activity(self):
         row = self.active
+        self.log_toggle.setVisible(bool(self.batch) or self.log_view.blockCount() > 1)
         self.cancel_current_button.setVisible(bool(self.batch))
         self.cancel_current_button.setEnabled(bool(row and row.status == "转换中"))
         self.cancel_batch_button.setVisible(bool(self.batch))
@@ -689,6 +739,18 @@ class MainWindow(QMainWindow):
         super().resizeEvent(event)
         self.show_activity()
 
+    def on_log(self, text):
+        self.log_view.appendPlainText(text)
+
+    def toggle_log(self):
+        visible = not self.log_view.isVisible()
+        self.log_view.setVisible(visible)
+        self.log_toggle.setText("隐藏日志" if visible else "显示日志")
+        if visible:
+            bar = self.log_view.verticalScrollBar()
+            bar.setValue(bar.maximum())
+            self.log_view.setFocus()
+
     def on_progress(self, message, percent):
         if self.active and self.active.status == "转换中":
             self.active.message = message
@@ -704,7 +766,8 @@ class MainWindow(QMainWindow):
             row.message = "此任务已停止"
         elif error is None:
             try:
-                row.final = publish_result(self.output_for_job, self.stage, row.source.stem, result)
+                row.final = publish_result(self.output_for_job, self.stage,
+                                           row.source.stem + page_range_suffix(row.page_ranges), result)
                 row.final_relative = row.final.relative_to(self.output_for_job)
                 row.status = "完成，有警告" if result.warnings else "已完成"
                 row.message = "\n".join(result.warnings)

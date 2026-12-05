@@ -2,25 +2,123 @@
 
 from dataclasses import dataclass
 import os
+import sys
 from pathlib import Path
 from tempfile import mkdtemp
 from typing import Literal
 
 
-Route = Literal["R1", "R2", "R3", "R4", "R5", "R4T"]
+Route = Literal["R1", "R2", "R3", "R4", "R5"]
+# Each pair is inclusive; a None end is an open range that only a page count can close.
+PageRange = tuple[tuple[int, int | None], ...]
+_PAGE_RANGE_HINT = "页码范围格式无效：请使用 15-25、3,5,7-9、1- 或 -25。"
+_PAGE_RANGE_DASHES = str.maketrans({"－": "-", "–": "-", "—": "-", "，": ",", "；": ",", "、": ",", "　": " "})
 OUTPUT_PDF = {"R2", "R3"}
 ROUTE_NAMES = {
     "R1": "EPUB → Markdown",
     "R2": "Markdown → PDF",
     "R3": "EPUB → PDF",
     "R4": "PDF → Markdown",
-    "R4T": "公式图片 → LaTeX",
     "R5": "Word → Markdown",
 }
 AUTO_ROUTES = dict.fromkeys((".md", ".markdown", ".mkd", ".mdown", ".txt"), "R2") | {
     ".pdf": "R4", ".docx": "R5", ".epub": "",
 }
+OCR_MODES = ("速读", "精修")
 UNFINISHED = {"待选格式", "待就绪", "待转换", "排队中", "转换中", "正在取消"}
+
+
+def parse_page_range(text: str) -> PageRange | None:
+    """Parse ``15-25``, ``3,5,7-9``, ``1-``, ``-25``; empty means the whole document."""
+    spec = (text or "").translate(_PAGE_RANGE_DASHES).strip()
+    if not spec:
+        return None
+    ranges: list[tuple[int, int | None]] = []
+    for token in spec.split(","):
+        token = token.strip()
+        if not token:
+            raise ValueError(_PAGE_RANGE_HINT)
+        start_text, dash, end_text = token.partition("-")
+        start_text, end_text = start_text.strip(), end_text.strip()
+        if not start_text and not end_text:
+            raise ValueError(_PAGE_RANGE_HINT)
+        try:
+            start = int(start_text) if start_text else 1
+            end: int | None = int(end_text) if end_text else (None if dash else start)
+        except ValueError:
+            raise ValueError(_PAGE_RANGE_HINT) from None
+        if start < 1 or (end is not None and end < start):
+            raise ValueError(_PAGE_RANGE_HINT)
+        ranges.append((start, end))
+    return tuple(ranges)
+
+
+def resolve_page_ranges(ranges: PageRange, page_count: int) -> tuple[tuple[int, int], ...]:
+    """Close open ends against the real page count, then merge overlapping ranges."""
+    if not ranges:
+        return ()
+    resolved: list[tuple[int, int]] = []
+    for start, end in ranges:
+        end = page_count if end is None else end
+        if start > page_count or end > page_count:
+            raise ValueError(f"页码范围超出 PDF 页数（共 {page_count} 页）。")
+        resolved.append((start, end))
+    merged: list[tuple[int, int]] = []
+    for start, end in sorted(resolved):
+        if merged and start <= merged[-1][1] + 1:
+            merged[-1] = (merged[-1][0], max(merged[-1][1], end))
+        else:
+            merged.append((start, end))
+    return tuple(merged)
+
+
+def page_range_suffix(ranges: tuple[tuple[int, int], ...] | None) -> str:
+    """File-name suffix for a subset: ``-p15-25``, ``-p19``, ``-p3-5_7-9``."""
+    if not ranges:
+        return ""
+    parts = [str(start) if start == end else f"{start}-{end}" for start, end in ranges]
+    return "-p" + "_".join(parts)
+
+
+def page_numbers(ranges: tuple[tuple[int, int], ...] | None, page_count: int) -> list[int]:
+    if not ranges:
+        return list(range(1, page_count + 1))
+    return [number for start, end in ranges for number in range(start, end + 1)]
+
+
+def _workspace_roots() -> list[Path]:
+    """应用、仓库与工作区根目录（用于自动查找 ocr-support / OCR_test）。"""
+    if getattr(sys, "frozen", False):
+        return [Path(sys.executable).resolve().parent]
+    repo = Path(__file__).resolve().parents[2]
+    return [repo, repo.parent]
+
+
+def find_ocr_workspace(configured: str = "", roots: list[Path] | None = None) -> Path | None:
+    """查找 OCR 工作区（精修档用）：设置值 → 环境变量 → 各级根目录下的 ocr-support/OCR_test。
+
+    工作区需同时具备 ``scripts/pdf_page_m1.py`` 与 ``envs/tools/Scripts/python.exe``。
+    """
+    def usable(path: Path) -> Path | None:
+        if (path / "scripts" / "pdf_page_m1.py").is_file() and (
+                path / "envs" / "tools" / "Scripts" / "python.exe").is_file():
+            return path
+        return None
+
+    candidates: list[Path] = []
+    if configured.strip():
+        candidates.append(Path(configured).expanduser())
+    env = os.environ.get("FORMATDESK_OCR_WORKSPACE", "").strip()
+    if env:
+        candidates.append(Path(env).expanduser())
+    for root in roots if roots is not None else _workspace_roots():
+        candidates.append(root / "ocr-support")
+        candidates.append(root / "OCR_test")
+    for candidate in candidates:
+        found = usable(candidate)
+        if found:
+            return found
+    return None
 
 
 class JobError(RuntimeError):
@@ -36,8 +134,7 @@ class ResolvedTools:
     xelatex: Path | None = None
     edge: Path | None = None
     ocr_model_dir: Path | None = None
-    paddle_python: Path | None = None
-    formula_models: Path | None = None
+    ocr_workspace: Path | None = None
 
 
 @dataclass(frozen=True)
@@ -47,7 +144,8 @@ class JobRequest:
     stage_dir: Path
     toc: bool = False
     page_size: Literal["auto", "a4"] = "auto"
-    formula_images: bool = False
+    page_range: tuple[tuple[int, int], ...] | None = None
+    ocr_mode: str = "速读"
 
 
 @dataclass(frozen=True)
@@ -69,7 +167,9 @@ class Row:
     percent: int | None = None
     error_kind: str = ""
     error_page: int | None = None
-    formula_images: bool = False
+    page_range: str = ""
+    page_ranges: tuple[tuple[int, int], ...] | None = None
+    ocr_mode: str = "速读"
 
 
 class Queue:
@@ -83,13 +183,13 @@ class Queue:
             for row in self.rows
         )
 
-    def add(self, source: Path, *, formula_edition=False) -> Row | None:
+    def add(self, source: Path) -> Row | None:
         suffix = source.suffix.lower()
         if suffix == ".doc":
             raise JobError("旧版 .doc 请先另存为 .docx。", "unsupported")
         if suffix not in AUTO_ROUTES:
             raise JobError("请选择 EPUB、PDF、Markdown、TXT 或 Word 文件。", "unsupported")
-        route = "R4T" if formula_edition else AUTO_ROUTES[suffix]
+        route = AUTO_ROUTES[suffix]
         if self._duplicate(source, route):
             return None
         row = Row(source)
@@ -106,6 +206,7 @@ class Queue:
         row.percent = None
         row.error_kind = ""
         row.error_page = None
+        row.page_ranges = None
         return True
 
 

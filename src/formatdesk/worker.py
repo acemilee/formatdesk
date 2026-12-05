@@ -13,13 +13,14 @@ from pathlib import Path
 from typing import Callable
 
 from formatdesk.resources import check_epub, local_path, prepare_docx, prepare_markdown, resolved_executable
-from formatdesk.tasks import JobError, JobRequest, JobResult, ResolvedTools
+from formatdesk.tasks import JobError, JobRequest, JobResult, ResolvedTools, page_range_suffix
 
 
 Progress = Callable[[str, int | None], None]
 
 
-def run_job(request: JobRequest, tools: ResolvedTools, emit: Progress) -> JobResult:
+def run_job(request: JobRequest, tools: ResolvedTools, emit: Progress,
+            log: Callable[[str], None] = lambda _: None) -> JobResult:
     source = local_path(request.source)
     if request.route == "R1":
         import epub2md
@@ -109,18 +110,31 @@ def run_job(request: JobRequest, tools: ResolvedTools, emit: Progress) -> JobRes
             target.write_text(formatted, encoding="utf-8")
         warnings.extend(line for line in proc.stderr.decode("utf-8", errors="replace").splitlines() if line.strip())
         return JobResult(target, tuple(warnings))
+    if request.route == "R4" and request.ocr_mode == "精修":
+        from formatdesk.refine import convert as refine_convert
+
+        target = request.stage_dir / "result" / (
+            request.source.stem + page_range_suffix(request.page_range) + ".md")
+        from formatdesk.tasks import find_ocr_workspace
+
+        workspace = tools.ocr_workspace or find_ocr_workspace()
+        warnings = refine_convert(source, target, workspace, emit, request.page_range, log)
+        return JobResult(target, warnings)
     if request.route == "R4":
         from formatdesk.pdf_markdown import pdf_to_markdown
 
-        target = request.stage_dir / "result" / (request.source.stem + ".md")
-        optional = (tools.paddle_python, tools.formula_models) if request.formula_images else None
-        return JobResult(target, pdf_to_markdown(source, target, tools.ocr_model_dir, emit, optional))
-    if request.route == "R4T":
-        from formatdesk.formulas import convert_image_edition
-        target = request.stage_dir / "result" / source.name
-        return JobResult(target, convert_image_edition(source, target, (tools.paddle_python, tools.formula_models),
-                                                       request.stage_dir.parent, emit))
+        target = request.stage_dir / "result" / (request.source.stem + page_range_suffix(request.page_range) + ".md")
+        return JobResult(target, pdf_to_markdown(source, target, tools.ocr_model_dir, emit,
+                                                 page_range=request.page_range))
     raise JobError("当前转换路线尚未接入。", "unsupported")
+
+
+def _request_from_raw(raw: dict, stage: Path) -> JobRequest:
+    page_range = raw.get("page_range")
+    if page_range:
+        page_range = tuple(tuple(pair) for pair in page_range)
+    return JobRequest(Path(raw["source"]), raw["route"], stage, raw["toc"], raw["page_size"],
+                      page_range, raw.get("ocr_mode", "速读"))
 
 
 def worker_main(stage: Path) -> int:
@@ -135,6 +149,10 @@ def worker_main(stage: Path) -> int:
     def emit(label, progress):
         with events.open("a", encoding="utf-8") as stream:
             stream.write(json.dumps({"label": label, "progress": progress}, ensure_ascii=False) + "\n")
+
+    def log(text):
+        with events.open("a", encoding="utf-8") as stream:
+            stream.write(json.dumps({"kind": "log", "text": text}, ensure_ascii=False) + "\n")
 
     try:
         # The parent opens this gate only after the worker is attached to its job object.
@@ -155,10 +173,9 @@ def worker_main(stage: Path) -> int:
                 if entry and not Path(entry).is_relative_to(bundle)
             )
         raw = json.loads((stage / "request.json").read_text(encoding="utf-8"))
-        request = JobRequest(Path(raw["source"]), raw["route"], stage, raw["toc"], raw["page_size"],
-                             raw.get("formula_images", False))
+        request = _request_from_raw(raw, stage)
         tools = ResolvedTools(**{k: Path(v) if v else None for k, v in raw["tools"].items()})
-        result = run_job(request, tools, emit)
+        result = run_job(request, tools, emit, log)
         payload = {"main": str(result.staged_main), "warnings": list(result.warnings)}
         status = 0
     except JobError as exc:

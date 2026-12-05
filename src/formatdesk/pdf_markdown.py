@@ -1,8 +1,6 @@
 """PDF text and scan extraction based on the local streaming OCR probe."""
 
 from importlib.util import find_spec
-from contextlib import ExitStack
-import json
 from pathlib import Path
 from urllib.parse import quote
 
@@ -26,9 +24,12 @@ def default_model_dir() -> Path | None:
     return Path(spec.origin).parent / "models" if spec and spec.origin else None
 
 
-def pdf_to_markdown(source: Path, target: Path, models: Path | None, emit, formula_tools=None):
+def pdf_to_markdown(source: Path, target: Path, models: Path | None, emit, page_range=None):
     import pymupdf
 
+    from formatdesk.tasks import page_numbers, resolve_page_ranges
+
+    warnings: list[str] = []
     try:
         document = pymupdf.open(source)
     except (RuntimeError, ValueError) as exc:
@@ -37,12 +38,17 @@ def pdf_to_markdown(source: Path, target: Path, models: Path | None, emit, formu
     engine = None
     images_dir = target.parent / "images"
     saved = {}
-    layout_engine = None
-    items = []
-    with ExitStack() as stack, document, target.open("w", encoding="utf-8", newline="\n") as stream:
+    with document, target.open("w", encoding="utf-8", newline="\n") as stream:
         if not document.is_pdf or document.needs_pass or document.page_count == 0:
             raise JobError("PDF 没有可读页面或需要密码。请先在阅读器中检查。", "input")
-        for number, page in enumerate(document, 1):
+        try:
+            resolved = resolve_page_ranges(page_range, document.page_count) if page_range else None
+        except ValueError as exc:
+            raise JobError(str(exc), "input") from exc
+        selected = page_numbers(resolved, document.page_count)
+        total = len(selected)
+        for done, number in enumerate(selected, 1):
+            page = document[number - 1]
             try:
                 text = page.get_text(sort=True).strip()
                 visible_images = page.get_image_info(xrefs=True)
@@ -55,7 +61,7 @@ def pdf_to_markdown(source: Path, target: Path, models: Path | None, emit, formu
                 if not text or scan_overlay:
                     if not visible_images and page.get_pixmap(dpi=24, colorspace=pymupdf.csGRAY, alpha=False).is_unicolor:
                         stream.write(f"<!-- page {number} blank -->\n\n")
-                        emit(f"已处理第 {number} / {document.page_count} 页", number * 100 // document.page_count)
+                        emit(f"已处理第 {number} / {document.page_count} 页", done * 100 // total)
                         continue
                     if engine is None:
                         from formatdesk.resources import local_path
@@ -76,29 +82,22 @@ def pdf_to_markdown(source: Path, target: Path, models: Path | None, emit, formu
                             "EngineConfig.onnxruntime.inter_op_num_threads": 1,
                             "EngineConfig.onnxruntime.use_cuda": False,
                         })
-                    emit(f"识别第 {number} / {document.page_count} 页", (number - 1) * 100 // document.page_count)
+                    emit(f"识别第 {number} / {document.page_count} 页", (done - 1) * 100 // total)
                     png = page.get_pixmap(dpi=150, alpha=False).tobytes("png")
-                    if formula_tools:
-                        from formatdesk import formulas
-                        if layout_engine is None:
-                            layout_engine = stack.enter_context(formulas.Inference(
-                                formula_tools, "PP-DocLayout-S", target.parent.parent))
-                        page_items, masked = formulas.locate(layout_engine, page, png, target.parent, number)
-                        text = formulas.merge_lines(engine(masked), page_items).strip()
-                        items.extend(page_items)
-                    else:
-                        recognized = engine(png)
-                        text = "\n".join(recognized.txts or ()).strip()
+                    recognized = engine(png)
+                    text = "\n".join(recognized.txts or ()).strip()
                     if not text:
                         if page.get_pixmap(dpi=48, colorspace=pymupdf.csGRAY, alpha=False).is_unicolor:
                             stream.write(f"<!-- page {number} blank -->\n\n")
-                            emit(f"已处理第 {number} / {document.page_count} 页", number * 100 // document.page_count)
+                            emit(f"已处理第 {number} / {document.page_count} 页", done * 100 // total)
                             continue
                         raise JobError(f"第 {number} 页未识别出文字。请检查原页清晰度。", "ocr", number)
                     if scan_overlay and not any(c.isalpha() for c in text):
                         raise JobError(f"第 {number} 页只识别到页码或数字，无法确认正文。请检查扫描质量。", "ocr", number)
                     method = "ocr"
-                    links = scan_images(pymupdf, document, page, visible_images, png, images_dir, number, saved)
+                    # A scanned page's whole bitmap is not document content: the
+                    # Markdown keeps the recognized text only.
+                    links = []
                 else:
                     method = "native"
                     links = []
@@ -118,18 +117,12 @@ def pdf_to_markdown(source: Path, target: Path, models: Path | None, emit, formu
                 stream.write(f"<!-- page {number} {method} -->\n\n{text}\n\n")
                 for idx, name in enumerate(links, 1):
                     stream.write(f"![第 {number} 页图 {idx}](images/{quote(name)})\n\n")
-                emit(f"已处理第 {number} / {document.page_count} 页", number * 100 // document.page_count)
+                emit(f"已处理第 {number} / {document.page_count} 页", done * 100 // total)
             except JobError:
                 raise
             except (OSError, ValueError, RuntimeError) as exc:
                 raise JobError(f"第 {number} 页无法完成转换。{exc}", "pdf_page", number) from exc
-    if formula_tools:
-        from formatdesk import formulas
-        manifest = dict(version=1, source_sha256=formulas.fingerprint(source), md=target.name,
-                        md_sha256=formulas.fingerprint(target), items=items, coordinates="rotated page points",
-                        layout=layout_engine.identity if layout_engine else None)
-        (target.parent / formulas.MANIFEST).write_text(json.dumps(manifest, indent=2), "utf8")
-    return ()
+    return tuple(warnings)
 
 
 def write_original(directory, saved, xref, data, stem):
@@ -139,22 +132,3 @@ def write_original(directory, saved, xref, data, stem):
         (directory / name).write_bytes(data["image"])
         saved[xref] = name
     return saved[xref]
-
-
-def scan_images(pymupdf, document, page, images, png, directory, number, saved):
-    # An embedded bitmap alone cannot reproduce a visible page number, annotation or drawing.
-    visible_ops = [kind for kind, _ in page.get_bboxlog() if kind != "ignore-text"]
-    if len(images) == 1 and page.rotation == 0 and visible_ops == ["fill-image"] and not page.first_annot:
-        img = images[0]
-        width, skew_y, skew_x, height, _, _ = img["transform"]
-        cover = page.rect & pymupdf.Rect(img["bbox"])
-        matching_canvas = abs(page.rect.get_area() - cover.get_area()) <= .01 * page.rect.get_area()
-        aspect = img["width"] / img["height"]
-        if img["xref"] and matching_canvas and width > 0 and height > 0 and abs(skew_x) + abs(skew_y) < .01 and abs(width / height - aspect) < .015:
-            data = document.extract_image(img["xref"])
-            if data and data["ext"] in IMAGE_TYPES and not data.get("smask"):
-                return [write_original(directory, saved, img["xref"], data, f"page-{number}")]
-    directory.mkdir(exist_ok=True)
-    name = f"page-{number}.png"
-    (directory / name).write_bytes(png)
-    return [name]

@@ -1,0 +1,62 @@
+# OCR 模型清单与获取方式（模型不随源码包分发）
+
+所有模型放入 OCR 支持目录（下文 `<support>`，本机为 `F:\formatdesk\ocr-support`）。
+可先运行 `dependencies/bootstrap-ocr-support.ps1` 自动建环境与 MFD；其余模型按本文手动放置或由首次运行自动下载。
+
+## 1. RapidOCR 三模型（随 exe 打包，源码运行时也需）
+目标路径：`<support>/envs/...` 不需要——由 pip 的 rapidocr 包自带，放在
+`<项目 venv>/Lib/site-packages/rapidocr/models/` 或 exe 的 `_internal/rapidocr/models/`。
+
+| 文件 | 字节 | SHA-256 |
+|---|---|---|
+| PP-OCRv6_det_small.onnx | 9,929,594 | 090F04ABCD9D9A7498BC4EBF677E4CB9BDCE1FE4197DDB7E529F1EF44E1FF94F |
+| PP-OCRv6_rec_small.onnx | 21,234,383 | 6F327246B50388F3C176AE304BD95767EA6DC0C9AE92153EF8CBE210B3C14884 |
+| ch_ppocr_mobile_v2.0_cls_mobile.onnx | 585,532 | E47ACEDF663230F8863FF1AB0E64DD2D82B838FCEB5957146DAB185A89D6215C |
+
+来源：`pip install rapidocr` 包内即可；无需单独下载。
+
+## 2. Pix2Text MFD 行内公式检测（精修档必需，约 76.6 MB）
+目标路径：`<support>/models/pix2text-mfd-1.5/pix2text-mfd-1.5.onnx`
+
+| 文件 | 字节 | SHA-256 |
+|---|---|---|
+| pix2text-mfd-1.5.onnx | 80,311,115 | 40D4FC852D99BCBF25A9478897D2F49FBBB8F7FDD6569C088CD1C31386293BD7 |
+
+下载（HF 镜像）：
+```
+https://hf-mirror.com/breezedeus/pix2text-mfd-1.5/resolve/main/pix2text-mfd-1.5.onnx
+```
+许可：模型卡标注 MIT；权重派生自 AGPL-3.0 上游导出，正式对外分发前需复核（见 `docs/NEW-MACHINE.md` 已知边界）。
+
+## 3. PaddleX 后台模型（精修档版面/公式/表格/编号必需，约 1,134 MB）
+目标路径：`<support>/models/paddlex/official_models/<模型目录>/`
+首次运行精修时由 PaddleX 自动下载（`PADDLE_PDX_MODEL_SOURCE=bos`，
+`PADDLE_PDX_CACHE_HOME=<support>/models/paddlex`，`ocr_hub/registry.py` 已内置这两项环境变量）。
+
+| 模型目录 | 大小 |
+|---|---|
+| PP-DocLayout_plus-L | 124.4 MB |
+| PP-FormulaNet_plus-M | 591.7 MB |
+| PP-FormulaNet_plus-S | 247.6 MB |
+| PP-OCRv6_medium_det | 59.4 MB |
+| PP-OCRv6_medium_rec | 73.3 MB |
+| PP-LCNet_x1_0_doc_ori | 6.6 MB |
+| UVDoc | 30.8 MB |
+
+来源：PaddleX 官方模型库（BOS），`paddleocr`/`paddlex` 运行时按需拉取；离线主机需先联网预热一次，或从已有支持目录复制 `models/paddlex`。
+
+## 4. 超分模型（plus-M 前处理用，约 0.2 MB）
+目标路径：`<support>/models/sr/<文件>`
+
+| 文件 | 字节 | SHA-256 |
+|---|---|---|
+| ESPCN_x2.pb | 86,446 | 59F77351E1D7C0057BF6FE088B4A8A07E42C468C8C8AEBB674A6B4EA1823221D |
+| ESPCN_x3.pb | 92,226 | 0E667DB7A431D14C32568ED79BF21701A64DF8B1D162E48CA1F8800AFFE2C2B3 |
+| FSRCNN_x2.pb | 38,973 | 366B33F0084C7B3F2BF6724F0A2C77BCA94FCEC9D7B6D72389D330073B380D5C |
+| FSRCNN_x3.pb | 40,093 | EFD38655A815908C6C8954DB6052F128E76A735F1DE657894C477D0DC0B64481 |
+
+来源：OpenCV contrib `dnn_superres` 的公开模型（TF-ESPCN / TF-FSRCNN 导出），也可从任意已有 OCR_test 工作区的 `models/sr` 复制。
+当前链路固定使用 `espcn_x3`（见 `packaging/ocr_chain/scripts/pdf_page_m1.py` 的 `SR_CHOICES` 默认值）。
+
+## 5. 不需要的模型
+Texo（AGPL，约 1.6 GB 环境）、pix2tex（权重 102 MB，扫描页效果差）、`PP-FormulaNet_plus-S` 之外的其余实验模型都不在精修链路中，无需下载。

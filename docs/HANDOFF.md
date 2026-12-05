@@ -1,31 +1,43 @@
 # HANDOFF
 
-## 当前状态（2026-12-01 · v0.1.2 候选 #02）
+## 当前状态（2026-12-04 · v0.1.2 候选 #02 + 精修档 MFD 行内公式回填 · 已重打本机分发版）
 
-- **代码与成品**：v0.1.2 源码快照已提交并打 tag `v0.1.2`。候选 [FormatDesk.exe](../build/package/v0.1.2-02/dist/FormatDesk/FormatDesk.exe) 由该快照构建（本机构建，不随仓库发布），SHA-256 为 `13f56e0138df33a9274393394b3fcfb179701e8783542fbd70460d5a1dcc8855`。核心随附 `_internal`，可选本地 M 组件位于同目录 `formula-models`。[本机使用说明](公式识别本机试用.md)
-- **当前功能**：保留五条原转换路线、队列与 B 款图标。扫描 PDF 可选含图版，RapidOCR 读取正文，PP-DocLayout-S 定位独立公式，原位裁图。之后可从应用打开含图版，以 PP-FormulaNet_plus-M 生成另存的数学版。续作记录按模型、配置和裁图哈希隔离。普通 MD 导入仍用于生成 PDF。
-- **入口**：`formatdesk.main` → `ui.main_window.MainWindow` → `process.WorkerProcess` → `worker.run_job`。R4 首步在 `pdf_markdown.pdf_to_markdown`，续作在 `formulas.convert_image_edition`，外部 Python 只执行随包的 `formula_engine.py`。源工具目录只读。
-- **依赖与限制**：原有 Markdown/Word 路线使用本机 Pandoc，Markdown → PDF 另需 XeLaTeX（ctex），EPUB → PDF 使用系统 Edge。RapidOCR 随核心包。独立公式增强需要本地 Paddle CPU 环境及可选权重。行内式、图中公式与表格数值均不在本版交付范围；原有扫描页叠加长可选页眉的误判仍是限制。
-- **当前计划与证据**：[v0.1.2 计划](施工计划-v0.1.2.md)、[TDD](TDD-v0.1.2.md)、[验收记录](验收记录.md)。[源码及成品小样](../build/qa/v012-start/)；[#02 验收回执](../build/qa/v012-final/)。`build/`、`output/` 是本机证据，不随仓库发布。用户选择可选本地 M 模型、主机网络保持在线，F07 系统级断网待验。独立人工复核、真实 Windows 双档缩放全流程及资源管理器拖放仍待实测。
-- **验收结论与下一动作**：F06 已运行并逐式评分，质量未通过。33 页 51 式中 16 条端到端正确（31.4%）；输出准确率 16/31，完整原位裁图 26/51。两阶段结果均可在 `output/` 的 v0.1.2 含图版和 LaTeX 版目录打开。[逐式错误清单](v0.1.2-公式逐式验收.md)。下一轮先用错例回归定位和段落顺序，再用新盲测集评价。v0.1.2 已作为源码候选发布 tag 与 Release，未宣称正式质量通过；断网、人审与正式发布仍待。
+- **代码基线**：`main` 上 `c3f33bd`「精修档接入 MFD 行内公式检测」，远端 `https://github.com/acemilee/formatdesk.git`。tag `v0.1.2` 指向旧快照；本轮改动未打新 tag。
+- **本机分发版**：`F:\formatdesk\FormatDesk.exe` 13,222,954 B，SHA-256 `795F733236839BAF74DA689E9B88507FE2F2558DDD2F0B4A058BC89807D81835`（PyInstaller 6.22.3，`_internal` 460 文件）。旧版 `FormatDesk.exe.prev` / `_internal.prev` 保留，可回退。构建/测试命令见 `dependencies/BUILD.md`。
+- **五条路线**：R1 EPUB→MD、R2 MD→PDF（Pandoc+XeLaTeX+ctex）、R3 EPUB→PDF（Edge）、R4 PDF→MD、R5 Word→MD。R4 仅两档：**速读**（生产默认，扫描页 RapidOCR 150 dpi）与**精修**（外部 OCR 链路）。三档下拉中的“自定义”暂无独立实现。
+- **页码**：仅 R4，`15-25`/`3,5,7-9`/`1-`/`-25`，留空全书；子集产物带 `-p15-25` 后缀（单页 `-p19`，多段 `-p3-5_7-9`）。
+- **进度与日志**：按页内阶段推进（渲染→版面→涂白→正文→编号→公式→表格→完成）；“显示日志”默认隐藏，点开显示 `[m1]` 链路日志。
+- **精修链路**：`src/formatdesk/refine.py` 外部调用 OCR 工作区 `scripts/pdf_page_m1.py`：180 dpi → PP-DocLayout_plus-L → **MFD 行内公式检测（仅 embedding，过滤/去重）** → 涂白行间与行内公式 → RapidOCR 正文 → 编号 OCR → PP-FormulaNet_plus-M（+espcn_x3）→ 组装，行内公式按视觉行回填 `$latex$`。工作区自动查找：设置 → `FORMATDESK_OCR_WORKSPACE` → 程序目录旁 `ocr-support`/`OCR_test`，全部留空可跑；缺失时精修就地「待就绪」。
+- **OCR 支持目录**（不随安装包，本机 `F:\formatdesk\ocr-support`，约 2.3 GB）：`scripts/`、`src/ocr_hub/`、`envs/{tools,paddle,rapidocr}`、`models/{paddlex,pix2text-mfd-1.5,sr}`。版本受控部分在 `packaging/ocr_chain/`，重建见 `dependencies/bootstrap-ocr-support.ps1`。**新机器接管先读 [NEW-MACHINE.md](NEW-MACHINE.md)**。
+- **已删除（2026-12-04）**：含图版、应用内公式替换（R4T）、公式裁图、Paddle 单进程后端及「打开含图版/识别公式/公式裁图」控件；`src/formatdesk/formulas.py`、`formula_engine.py` 及相关测试已移除。
+- **输出策略**：扫描页只输出识别文本，不输出整页位图；文字页正文插图仍导出；精修行内公式在检出且识别通过时回填，未检出者保持原文。
 
-### 复验入口
+## 验收与已知边界
 
-2026-12-01 · 可选模型实验：已在项目内独立部署 pix2tex 0.1.4。26 张完整实际裁图的一次整式转写为 pix2tex 7/26、Paddle M 18/26。桌面程序仍用 M。[试用命令、对照组和评测明细](pix2tex本机部署与同图评测.md)。
+- **第 19 页精修实测**（对照 `F:\formatdesk\output\p019_ppformulanet-plus-m.md`，人工复核 100%）：冻结 `--worker` 68.5 s、1,816 B；`ε_r` → `(\varepsilon_{r})`；`$P_{\mathbf{r}}$`/`$P_{\mathbf{i}}$` 回填；7 个行间公式与 `\tag{1.5}–(1.11)` 保留。速读同页 3.11 s/62 B。
+- **边界**：版面与 MFD 都未检出的行内符号仍丢失（括号内单字符、纯符号）；MFD 对行间是块级合并，只取 embedding；公式识别仍有错下标（如 `P_r→P_t`）；表格仅 T1 有线框规则表；页眉页脚只标记不剔除、跨页段落不合并；图中公式/表格内公式不处理；整书精修 30–60 分钟量级；R5 冻结版未验；NSIS 未重打。
+- **许可**：整包 AGPL-3.0-or-later（EbookLib + PyMuPDF）；`packaging/THIRD_PARTY_NOTICES.md` 仍漏列 PyMuPDF/RapidOCR/onnxruntime/OpenCV/numpy 等，对外分发前补齐。MFD 模型卡 MIT，但权重派生自 AGPL-3.0 上游，需复核。
+- **冻结基线（历史）**：`docs/基线-第15-25页-2026-12-04.md` 记录的是“R4 正文 OCR + 可选公式层 + R4T”旧架构的五维指标（11 页 31.1 s 仅 OCR；31/39/40.9 s 等）。其中公式层/R4T 已删除，该目录 `build/qa/baseline-current/` 保留作历史对照，**不得覆盖**；速读正文部分仍可作回归参考。
 
-从项目根 PowerShell 执行，每次使用新的工作目录。源测试依赖本机样书和已准备好的模型，系统级断网验收只在用户另行安排的隔离环境下运行。
+## 复验入口（本机）
 
 ```powershell
-$py = 'F:\python313\python.exe'
+$py = 'F:\formatdesk\.venv\Scripts\python.exe'
 $env:PYTHONPATH = (Resolve-Path src).Path
-$env:FORMATDESK_QA_EXE = (Resolve-Path 'build/package/v0.1.2-02/dist/FormatDesk/FormatDesk.exe').Path
-$env:FORMATDESK_FORMULA_BOOK = (Resolve-Path '验证/实用射频测试和测量.pdf').Path
-$run = Join-Path $PWD ('build/qa/v012-check-' + [guid]::NewGuid().ToString('N'))
-New-Item -Type Directory -Path "$run/temp" | Out-Null
-$env:TMP = $env:TEMP = "$run/temp"
-& $py -B -m pytest -q -p no:cacheprovider --basetemp "$run/formulas" tests/test_formula_output.py
-& $py -B -m pytest -q -p no:cacheprovider --basetemp "$run/pkg" tests/test_packaged.py
-& $py -B tests/acceptance.py --short --exe $env:FORMATDESK_QA_EXE --run "$run/short"
+# 1) 定向单测（约 20 s，应全绿）
+& $py -B -m pytest -q -p no:cacheprovider tests/test_tasks.py tests/test_routes.py tests/test_ocr_workspace.py
+# 2) 精修外部链路（需支持目录与样书，约 70 s）
+$env:FORMATDESK_TEST_EXTERNAL = '1'
+$env:FORMATDESK_TEST_OCR_WORKSPACE = 'F:\formatdesk\ocr-support'
+& $py -B -m pytest -q -p no:cacheprovider tests/test_refine.py
+# 3) 冻结 exe 精修冒烟（stage 目录内写 request.json，tools 键为 pandoc/xelatex/edge/ocr_model_dir/ocr_workspace）
+#    预期：~68 s、MD 1,816 B、含 (\varepsilon_{r}) 与 $P_{\mathbf{r}}$、events.jsonl 含 log 行
+# 4) 迁移包自检
+pwsh -File dependencies\bootstrap-ocr-support.ps1 -SupportDir F:\formatdesk\ocr-support -RepoRoot (Get-Location) -DryRun
 ```
 
-2026-11-20 · v0.1.1 候选 #02 修复 EPUB 菜单黑底和快速点击，保留[历史成品与实测](验收记录.md)；更早的 v0.1.0 基线与 Qt DLL 经验见[经验记录](lessons.md)。
+## 历史与交接
+
+- 新机器接管、OCR 方案、模型清单、接管步骤与排查：**[NEW-MACHINE.md](NEW-MACHINE.md)**。
+- 迁移包依赖事实：`dependencies/versions.txt`、`models.txt`、`BUILD.md`、`requirements-*.txt`；链路源码快照：`packaging/ocr_chain/`。
+- 更早版本与踩坑：`docs/验收记录.md`、`docs/lessons.md`；公式逐式验收：`docs/v0.1.2-公式逐式验收.md`；OCR 模式定义：`docs/OCR模式-定义与取舍.md`。
