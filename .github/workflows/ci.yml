@@ -25,7 +25,7 @@ jobs:
       - name: Install test dependencies
         run: |
           python -m pip install --upgrade pip
-          python -m pip install pytest numpy opencv-python-headless
+          python -m pip install pytest numpy opencv-python-headless pymupdf lxml
 
       - name: Run unit tests
         shell: pwsh
