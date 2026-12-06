@@ -5,6 +5,9 @@
 流程：裁表格 -> 二值化 -> 形态学提横/竖线 -> 投影出格线坐标 -> 单元格矩形
      -> 每格内缩裁图 -> 一次 TextRecognition 批量识别 -> 行/列网格 -> markdown/html。
 
+math_backfill=True 时，对表头做“底数+下标”连通域回填，把 ``温度系数F``
+还原成 ``温度系数$F_{t}$``。下标直接用同一个 PP-OCRv6 识别单字，不调用公式模型。
+
 约定：适配器只做表格层；页面渲染、版面检测、涂白与组装由 scripts/pdf_page_m1.py 负责。
 """
 
@@ -55,15 +58,75 @@ def _clusters(indices: list[int], gap: int = 2) -> list[int]:
     return [int(round(sum(group) / len(group))) for group in groups]
 
 
-def _line_positions(mask, axis: int, min_ratio: float) -> list[int]:
-    """axis=1：横线（按行投影后的行坐标）；axis=0：竖线（按列投影后的列坐标）。"""
+def _line_positions(mask, axis: int, min_ratio: float, band: int = 1) -> list[int]:
+    """axis=1：横线（按行投影后的行坐标）；axis=0：竖线（按列投影后的列坐标）。
+
+    band>1 时先取相邻 band 行/列的最大值，容忍扫描线跨 2-3 行的情况。
+    """
     sums = mask.sum(axis=axis) / 255.0
     length = mask.shape[1] if axis == 1 else mask.shape[0]
+    if band > 1:
+        half = band // 2
+        padded = np.pad(sums, (half, half), mode="edge")
+        sums = np.max([padded[i : i + len(sums)] for i in range(band)], axis=0)
     indices = [int(i) for i in np.where(sums >= max(2.0, length * min_ratio))[0]]
     return _clusters(indices)
 
 
-def detect_grid(binary) -> tuple[list[int], list[int]]:
+def _rotate(image, angle: float, border_value):
+    """绕中心旋转；二值图用最近邻，彩色图用双三次。"""
+    import cv2
+
+    height, width = image.shape[:2]
+    matrix = cv2.getRotationMatrix2D((width / 2.0, height / 2.0), angle, 1.0)
+    flags = cv2.INTER_NEAREST if image.ndim == 2 else cv2.INTER_CUBIC
+    return cv2.warpAffine(
+        image,
+        matrix,
+        (width, height),
+        flags=flags,
+        borderValue=border_value,
+    )
+
+
+def _estimate_skew(binary) -> float:
+    """估计表格横线的倾斜角（度）。
+
+    在缩略图上按 0.1 度粗搜，再在最优角附近细化。返回 0 表示不需要旋转。
+    """
+    import cv2
+
+    height, width = binary.shape[:2]
+    if width < 80 or height < 40:
+        return 0.0
+    scale = min(1.0, 700.0 / width)
+    if scale < 1.0:
+        small = cv2.resize(
+            binary,
+            (max(1, int(round(width * scale))), max(1, int(round(height * scale)))),
+            interpolation=cv2.INTER_NEAREST,
+        )
+    else:
+        small = binary
+    small_h, small_w = small.shape[:2]
+    kernel = cv2.getStructuringElement(cv2.MORPH_RECT, (max(20, small_w // 12), 1))
+
+    def score(angle: float) -> float:
+        rotated = _rotate(small, angle, 0)
+        horizontal = cv2.morphologyEx(rotated, cv2.MORPH_OPEN, kernel, iterations=1)
+        return float(horizontal.sum(axis=1).max()) / 255.0 / max(1, small_w)
+
+    base_score = score(0.0)
+    coarse = [(score(step / 10.0), step / 10.0) for step in range(-15, 16)]
+    best_score, best_angle = max(coarse)
+    fine = [(score(best_angle + step / 20.0), best_angle + step / 20.0) for step in range(-2, 3)]
+    best_score, best_angle = max(fine)
+    if abs(best_angle) < 0.15 or best_score < 0.55 or best_score - base_score < 0.05:
+        return 0.0
+    return round(best_angle, 2)
+
+
+def detect_grid(binary, min_ratio: float = 0.5, band: int = 1) -> tuple[list[int], list[int]]:
     """返回 (竖线 x 坐标, 横线 y 坐标)。"""
     import cv2
 
@@ -72,8 +135,8 @@ def detect_grid(binary) -> tuple[list[int], list[int]]:
     vertical_kernel = cv2.getStructuringElement(cv2.MORPH_RECT, (1, max(20, height // 12)))
     horizontal = cv2.morphologyEx(binary, cv2.MORPH_OPEN, horizontal_kernel, iterations=1)
     vertical = cv2.morphologyEx(binary, cv2.MORPH_OPEN, vertical_kernel, iterations=1)
-    xs = _line_positions(vertical, axis=0, min_ratio=0.5)
-    ys = _line_positions(horizontal, axis=1, min_ratio=0.5)
+    xs = _line_positions(vertical, axis=0, min_ratio=min_ratio, band=band)
+    ys = _line_positions(horizontal, axis=1, min_ratio=min_ratio, band=band)
     return xs, ys
 
 
@@ -94,6 +157,192 @@ def _clean_cell_text(text: str) -> str:
     text = text.replace("|", "\\|")
     text = re.sub(r"\s+", " ", text).strip()
     return text
+
+
+# 表头公式回填：只处理“中文前缀 + 单个拉丁字母 + 可选括号后缀”的表头。
+# 例如“温度系数F” -> “温度系数$F_{t}$”，“高度系数F（平均值）” -> “高度系数$F_{a}$（平均值）”。
+_HEADER_MATH_RE = re.compile(
+    r"^(?P<prefix>.*?)(?P<base>[A-Za-z])(?P<suffix>\s*[（(][^）)]*[）)])?$"
+)
+_MATH_UNIT_RE = re.compile(r"(?i)(?:db|mhz|khz|ghz|hz|kv|kw|mw|mm|cm|km|kg|℃|°c|%)")
+_MAX_MATH_HEADERS = 12
+
+
+def _header_math_parts(text: str):
+    """拆出表头里的前缀、底数、后缀；不是可回填表头时返回 None。"""
+    text = text.strip()
+    if not text or "$" in text or "/" in text or _MATH_UNIT_RE.search(text):
+        return None
+    match = _HEADER_MATH_RE.match(text)
+    if not match:
+        return None
+    prefix = match.group("prefix").strip()
+    base = match.group("base")
+    suffix = match.group("suffix") or ""
+    if not prefix or len(base) != 1:
+        return None
+    return prefix, base, suffix
+
+
+def _glyph_components(cell) -> list[dict]:
+    """返回单元格内的连通域（已去掉表格外框大矩形）。"""
+    import cv2
+
+    gray = cv2.cvtColor(cell, cv2.COLOR_BGR2GRAY)
+    _, binary = cv2.threshold(gray, 0, 255, cv2.THRESH_BINARY_INV + cv2.THRESH_OTSU)
+    count, _, stats, _ = cv2.connectedComponentsWithStats(binary, 8)
+    height, width = gray.shape[:2]
+    components: list[dict] = []
+    for index in range(1, count):
+        x, y, w, h, area = [int(value) for value in stats[index]]
+        if area < 5 or h < 6 or w < 2:
+            continue
+        if w >= width * 0.9 and h >= height * 0.8:
+            continue
+        components.append({"x": x, "y": y, "w": w, "h": h, "area": area})
+    return components
+
+
+def _math_pair(cell) -> tuple[dict, dict] | None:
+    """在表头单元格里找 (底数字母, 右下方下标) 的连通域组合。"""
+    components = _glyph_components(cell)
+    if not components:
+        return None
+    width = cell.shape[1]
+    subscripts = [
+        item
+        for item in components
+        if 3 <= item["w"] <= 14
+        and 6 <= item["h"] <= 12
+        and item["area"] >= 5
+        and item["x"] > width * 0.25
+    ]
+    for subscript in sorted(subscripts, key=lambda item: item["x"], reverse=True):
+        bases = []
+        for item in components:
+            if not (11 <= item["w"] <= 24 and 12 <= item["h"] <= 26):
+                continue
+            if not 0.45 <= item["w"] / max(1, item["h"]) <= 1.6:
+                continue
+            if item["y"] >= subscript["y"] + 2:
+                continue
+            if item["y"] + item["h"] < subscript["y"] + subscript["h"] * 0.6:
+                continue
+            if item["x"] >= subscript["x"] + 1:
+                continue
+            if item["x"] + item["w"] < subscript["x"] - 4:
+                continue
+            bases.append(item)
+        if bases:
+            base = max(bases, key=lambda item: item["x"] + item["w"])
+            return base, subscript
+    return None
+
+
+def _glyph_crop(cell, box: dict, pad: int, scale: int):
+    """裁一个连通域，放大并加白边，供单字识别。"""
+    import cv2
+
+    height, width = cell.shape[:2]
+    x1 = max(0, box["x"] - pad)
+    y1 = max(0, box["y"] - pad)
+    x2 = min(width, box["x"] + box["w"] + pad)
+    y2 = min(height, box["y"] + box["h"] + pad)
+    crop = cell[y1:y2, x1:x2]
+    if crop.size == 0:
+        return None
+    crop = cv2.resize(crop, None, fx=scale, fy=scale, interpolation=cv2.INTER_CUBIC)
+    return cv2.copyMakeBorder(crop, 20, 20, 20, 20, cv2.BORDER_CONSTANT, value=(255, 255, 255))
+
+
+def _prediction(result) -> tuple[str, float]:
+    payload = getattr(result, "json", None) or {}
+    res = payload.get("res") or {}
+    return str(res.get("rec_text") or "").strip(), float(res.get("rec_score") or 0.0)
+
+
+def _backfill_header_math(page_image, rects: list[dict], texts: list[str], table_box: tuple[int, int]) -> dict:
+    """用连通域定位表头下标，再用已加载的 PP-OCRv6 单字识别回填 LaTeX。
+
+    不调用公式模型：第 24 页实测 40px 高表头小字上，公式模型不如单字 OCR 稳。
+    """
+    ox, oy = table_box
+    jobs = []
+    for index, (rect, text) in enumerate(zip(rects, texts)):
+        if rect["row"] != 0 or not text or len(jobs) >= _MAX_MATH_HEADERS:
+            continue
+        parts = _header_math_parts(text)
+        if parts is None:
+            continue
+        x1 = max(0, ox + rect["x1"] + 6)
+        x2 = min(page_image.shape[1], ox + rect["x2"] - 6)
+        y1 = max(0, oy + rect["y1"] + 6)
+        y2 = min(page_image.shape[0], oy + rect["y2"] - 6)
+        if x2 - x1 < 8 or y2 - y1 < 8:
+            continue
+        cell = page_image[y1:y2, x1:x2].copy()
+        pair = _math_pair(cell)
+        if pair is None:
+            continue
+        base, subscript = pair
+        base_crop = _glyph_crop(cell, base, 1, 6)
+        variants = [
+            _glyph_crop(cell, subscript, pad, scale)
+            for pad, scale in ((1, 8), (1, 12), (4, 8), (4, 12))
+        ]
+        variants = [crop for crop in variants if crop is not None]
+        if base_crop is None or not variants:
+            continue
+        jobs.append(
+            {
+                "index": index,
+                "prefix": parts[0],
+                "base": parts[1],
+                "suffix": parts[2],
+                "base_crop": base_crop,
+                "variants": variants,
+            }
+        )
+
+    stats = {"enabled": True, "candidates": len(jobs), "applied": 0, "rejected": 0}
+    if not jobs:
+        return stats
+    recognizer = _get_recognizer()
+    base_results = recognizer.predict([job["base_crop"] for job in jobs], batch_size=8)
+    survivors = []
+    for job, result in zip(jobs, base_results):
+        text, _score = _prediction(result)
+        if len(text) == 1 and text.upper() == job["base"].upper():
+            survivors.append(job)
+        else:
+            stats["rejected"] += 1
+
+    sub_crops = []
+    owners = []
+    for job in survivors:
+        for crop in job["variants"]:
+            sub_crops.append(crop)
+            owners.append(job)
+    if not sub_crops:
+        return stats
+    sub_results = recognizer.predict(sub_crops, batch_size=8)
+    best: dict[int, tuple[str, float]] = {}
+    for job, result in zip(owners, sub_results):
+        text, score = _prediction(result)
+        if not re.fullmatch(r"[A-Za-z]", text):
+            continue
+        index = job["index"]
+        if index not in best or score > best[index][1]:
+            best[index] = (text, score)
+
+    for job in survivors:
+        chosen = best.get(job["index"])
+        if chosen is None:
+            stats["rejected"] += 1
+            continue
+        texts[job["index"]] = f"{job['prefix']}${job['base']}_{{{chosen[0]}}}${job['suffix']}"
+        stats["applied"] += 1
+    return stats
 
 
 def _escape_md(text: str) -> str:
@@ -185,7 +434,7 @@ def _recognize_cells(image, rects: list[dict], table_box: tuple[int, int], pad: 
     return texts
 
 
-def recognize_table(page_image, gray, block: dict) -> dict:
+def recognize_table(page_image, gray, block: dict, math_backfill: bool = False) -> dict:
     import cv2
 
     x1, y1, x2, y2 = [int(round(float(v))) for v in block["box"]]
@@ -195,16 +444,29 @@ def recognize_table(page_image, gray, block: dict) -> dict:
         raise RuntimeError("表格区域过小")
     crop_gray = gray[y1:y2, x1:x2]
     binary = _binarize(crop_gray)
+    crop_image = page_image[y1:y2, x1:x2]
+    skew = _estimate_skew(binary)
+    if skew:
+        binary = _rotate(binary, skew, 0)
+        crop_image = _rotate(crop_image, skew, (255, 255, 255))
     # 去掉表格外框外的杂线：外框内缩 1px 无必要，直接投影。
     xs, ys = detect_grid(binary)
+    if len(xs) < 2 or len(ys) < 2:
+        # 极少数残差倾斜：放宽单行阈值并容忍 3 行跨线。
+        xs, ys = detect_grid(binary, min_ratio=0.35, band=3)
     rects = cell_rects(xs, ys, binary.shape[1], binary.shape[0])
     if len(xs) < 2 or len(ys) < 2 or not rects:
         raise RuntimeError(f"未检测到表格格线（竖线 {len(xs)} 条，横线 {len(ys)} 条）")
-    texts = _recognize_cells(page_image, rects, (x1, y1))
+    texts = _recognize_cells(crop_image, rects, (0, 0))
+    math_stats = {"enabled": False, "candidates": 0, "applied": 0, "rejected": 0}
+    if math_backfill:
+        math_stats = _backfill_header_math(crop_image, rects, texts, (0, 0))
     rows = max(rect["row"] for rect in rects) + 1
     cols = max(rect["col"] for rect in rects) + 1
     grid = [["" for _ in range(cols)] for _ in range(rows)]
     cells = []
+    origin_x = 0 if skew else x1
+    origin_y = 0 if skew else y1
     for rect, text in zip(rects, texts):
         grid[rect["row"]][rect["col"]] = text
         cells.append(
@@ -212,7 +474,12 @@ def recognize_table(page_image, gray, block: dict) -> dict:
                 "row": rect["row"],
                 "col": rect["col"],
                 "text": text,
-                "box": [x1 + rect["x1"], y1 + rect["y1"], x1 + rect["x2"], y1 + rect["y2"]],
+                "box": [
+                    origin_x + rect["x1"],
+                    origin_y + rect["y1"],
+                    origin_x + rect["x2"],
+                    origin_y + rect["y2"],
+                ],
             }
         )
     md = build_markdown(grid)
@@ -225,6 +492,8 @@ def recognize_table(page_image, gray, block: dict) -> dict:
         "markdown": md,
         "html": html,
         "grid_lines": {"x": xs, "y": ys},
+        "skew_angle": skew,
+        "math_backfill": math_stats,
     }
 
 
@@ -237,6 +506,7 @@ def run(args) -> dict:
         raise RuntimeError(f"缺少版面 JSON: --opt layout=<path>（收到 {layout_path}）")
     layout = json.loads(layout_path.read_text(encoding="utf-8"))
     blocks = [item for item in layout.get("items") or [] if item.get("label") == "table"]
+    math_backfill = str(args.opts.get("math_backfill") or "0").lower() in {"1", "true", "yes", "on"}
 
     print(f"[table] 页面 {page_path.name}：{len(blocks)} 个表格区域", flush=True)
     items = []
@@ -244,7 +514,7 @@ def run(args) -> dict:
         region_id = str(block.get("region_id") or "")
         item_started = time.perf_counter()
         try:
-            result = recognize_table(page_image, gray, block)
+            result = recognize_table(page_image, gray, block, math_backfill=math_backfill)
             item = {
                 "id": region_id,
                 "ok": True,
@@ -256,6 +526,8 @@ def run(args) -> dict:
                 "markdown": result["markdown"],
                 "html": result["html"],
                 "grid_lines": result["grid_lines"],
+                "skew_angle": result.get("skew_angle", 0.0),
+                "math_backfill": result["math_backfill"],
                 "elapsed_ms": round((time.perf_counter() - item_started) * 1000.0, 1),
             }
         except Exception as exc:  # noqa: BLE001 - 单表失败不应中断整页

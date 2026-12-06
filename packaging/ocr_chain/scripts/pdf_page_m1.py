@@ -43,6 +43,8 @@ PADDLE_ENV = {
 }
 TEXT_LABELS = {"text", "paragraph_title", "figure_title"}
 MASKED_LABELS = "formula,formula_number,header,number,footer,table"
+TABLE_CACHE_SCHEMA = 3
+TABLE_MATH_BACKFILL = True
 FORMULA_ENGINES = {
     "ppformulanet-plus-m": {
         "adapter": "formula_batch",
@@ -578,22 +580,39 @@ def ocr_tables(page_png: Path, layout: dict, work_dir: Path, force: bool = False
     """识别版面里的表格区域（T1：OpenCV 线框 + PP-OCRv6 单元格识别）；返回 region_id -> 结果。"""
     blocks = [item for item in layout.get("items") or [] if item.get("label") == "table"]
     cache = work_dir / f"{page_png.stem}.tables.json"
+    payload = None
     if cache.is_file() and not force:
-        print(f"[m1] 复用表格识别结果 {cache}", flush=True)
-        payload = json.loads(cache.read_text(encoding="utf-8"))
-    elif not blocks:
-        payload = {"items": []}
-    else:
-        layout_path = work_dir / f"{page_png.stem}.layout.json"
-        print(f"[m1] 表格识别（OpenCV 线框 + PP-OCRv6_medium_rec，{len(blocks)} 个）…", flush=True)
-        payload = run_adapter_command(
-            "paddle",
-            "table_ocr",
-            ["--image", str(page_png), "--opt", f"layout={layout_path}"],
-            env_extra=PADDLE_ENV,
-            timeout_s=1800.0,
-        )
-        cache.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+        try:
+            cached = json.loads(cache.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            cached = None
+        if cached is not None and cached.get("schema") == TABLE_CACHE_SCHEMA:
+            print(f"[m1] 复用表格识别结果 {cache}", flush=True)
+            payload = cached
+        else:
+            print("[m1] 表格缓存版本过期，重新识别", flush=True)
+    if payload is None:
+        if not blocks:
+            payload = {"schema": TABLE_CACHE_SCHEMA, "items": []}
+        else:
+            layout_path = work_dir / f"{page_png.stem}.layout.json"
+            print(f"[m1] 表格识别（OpenCV 线框 + PP-OCRv6_medium_rec，{len(blocks)} 个）…", flush=True)
+            payload = run_adapter_command(
+                "paddle",
+                "table_ocr",
+                [
+                    "--image",
+                    str(page_png),
+                    "--opt",
+                    f"layout={layout_path}",
+                    "--opt",
+                    f"math_backfill={1 if TABLE_MATH_BACKFILL else 0}",
+                ],
+                env_extra=PADDLE_ENV,
+                timeout_s=1800.0,
+            )
+            payload["schema"] = TABLE_CACHE_SCHEMA
+            cache.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
     return {str(item.get("id")): item for item in payload.get("items") or []}
 
 
@@ -918,6 +937,7 @@ def assemble(
                 "cells": result.get("cells") or [],
                 "markdown": result.get("markdown") or "",
                 "html": result.get("html") or "",
+                "skew_angle": result.get("skew_angle") or 0.0,
                 "ok": ok,
                 "needs_review": not ok,
                 "notes": "" if ok else str(result.get("error") or "表格识别失败"),
@@ -951,7 +971,7 @@ def build_markdown(page: int, blocks: list[dict], stats: dict, meta: dict) -> st
             if markdown:
                 lines.extend([markdown, ""])
             elif block.get("needs_review"):
-                lines.extend([f"<!-- 表格识别失败：{block.get('notes') or '未知原因'} -->", ""])
+                lines.extend([f"> 表格识别失败：{block.get('notes') or '未知原因'}", ""])
         # inline_formula 不在 M1 正文里输出
     return "\n".join(lines).rstrip() + "\n"
 

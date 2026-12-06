@@ -4,7 +4,13 @@ __pycache__/
 .venv/
 build/
 dist/
+*.exe
+*.msi
+*.pdb
 .superpowers/
+
+# 交接压缩包与构建产物，不进入源码仓库。
+/docs/FormatDesk-handover-*.zip
 
 # 本机配置、凭据与临时文件。
 .env
