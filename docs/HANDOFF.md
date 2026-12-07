@@ -58,7 +58,7 @@ pwsh -File dependencies\bootstrap-ocr-support.ps1 -SupportDir F:\formatdesk\ocr-
 
 ## 本机记录（2026-12-07，本地未推送）
 
-- **本机分发版（2026-12-07 重建）**：`F:\formatdesk\FormatDesk.exe` 13,224,031 B，SHA-256 `5AB3A4E7069449730ABEBF583C71D9484927B33A99AC575D2327B8E731AAF92D`；`_internal` 460 文件、504,964,541 B。旧版备份 `FormatDesk.exe.prev-v014` / `_internal.prev-v014`。本轮改动在 `src/formatdesk/refine.py`（图块复制）与运行副本 `ocr-support` 的 `pdf_page_m1.py`/`table_ocr.py`，故需重建 exe 才能让 GUI 生效；冻结 `--worker` 第 152 页冒烟 55.7 s 通过（见上）。
+- **本机分发版（2026-12-07 重建，当前）**：`F:\formatdesk\FormatDesk.exe` 13,224,031 B，SHA-256 `9666FE1E44B5D00246871A8E81C7BDD4325C3AB61DDB2C367D39C9BD179FAF2E`；`_internal` 460 文件、504,964,541 B；构建源 `build/package/v0.1.4-align2/dist`（PyInstaller 6.22.3，59 s）。旧版备份 `FormatDesk.exe.prev-20261207` / `_internal.prev-20261207`（更早的 `.prev`、`.prev-v014` 保留）。本轮改动只在 `packaging/ocr_chain` 外部脚本与白名单、`src/formatdesk/refine.py` 图块复制，exe 内嵌源码随 HEAD 重建；冻结 `--worker` 精修第 152 页冒烟 74.4 s 通过（图题可见、图 98,068 B、无警告），离屏 GUI 启动存活。
 
 - **事故与回退**：会话中曾新增上游 v0.1.4 不存在的“图表精确切割”本地补丁（`a6d110b`：`detect_chart_regions.py`、`pdf_page_m1.py` 图表分支、表格改为 `figures/` 裁图引用），用户指出后已 `git revert a6d110b` → `567c4d7`，恢复官方行为：表格由 `table_ocr` 线框+单元格 OCR 重建为 GFM Markdown，不输出裁图。
 - **同时回退**：`git revert 9ea6c20` → `2b0b5ef`（移除 `refine.py` 的图片复制与 `test_refine_refs.py`）；支持目录 `C:\Users\xywu\AppData\Local\FormatDesk\ocr-support` 的 `scripts/pdf_page_m1.py` 已恢复官方版本（45,905 B，SHA-256 `E4A50581…`，与官方 zip 差异仅 CRLF）。
