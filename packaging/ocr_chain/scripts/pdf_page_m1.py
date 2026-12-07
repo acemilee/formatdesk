@@ -43,6 +43,8 @@ PADDLE_ENV = {
 }
 TEXT_LABELS = {"text", "paragraph_title", "figure_title"}
 MASKED_LABELS = "formula,formula_number,header,number,footer,table"
+TABLE_CACHE_SCHEMA = 3
+TABLE_MATH_BACKFILL = True
 FORMULA_ENGINES = {
     "ppformulanet-plus-m": {
         "adapter": "formula_batch",
@@ -324,6 +326,8 @@ def mask_page(page_png: Path, layout: dict, work_dir: Path, debug: bool, keep: l
             str(masked_path),
             "--labels",
             MASKED_LABELS,
+            "--fill",
+            "auto",
             *extra,
             *(["--debug-out", str(debug_path)] if debug_path else []),
         ]
@@ -392,7 +396,12 @@ def detect_inline_formulas(page_png: Path, layout: dict, work_dir: Path, dpi: in
     occupied = [
         _box_of(item)
         for item in items
-        if item.get("label") in {"formula", "formula_number", "table"} and item.get("box")
+        if item.get("label") in {"formula", "formula_number"} and item.get("box")
+    ]
+    table_boxes = [
+        _box_of(item)
+        for item in items
+        if item.get("label") == "table" and item.get("box")
     ]
     scale = dpi / 150.0
     crops_dir = work_dir / "crops"
@@ -410,6 +419,10 @@ def detect_inline_formulas(page_png: Path, layout: dict, work_dir: Path, dpi: in
         if float(det.get("score") or 0.0) < INLINE_MIN_SCORE:
             continue
         if width < INLINE_MIN_WIDTH * scale or height < INLINE_MIN_HEIGHT * scale:
+            continue
+        # 表格内部的数字/符号不是行内公式。表格框很大，IoU 很小，必须用
+        # “中心点落在表格内”判断，否则会把整张表的单元格数字塞进 INLINE_MAX。
+        if any(_inside(_center(box), table, 0.0) for table in table_boxes):
             continue
         if any(_iou(box, other) > INLINE_OVERLAP_SKIP for other in occupied):
             continue
@@ -494,26 +507,112 @@ def ocr_formulas(crops: list[dict], work_dir: Path, engine: str = "ppformulanet-
     return out
 
 
+def _normalize_inline_latex(latex: str) -> str:
+    """把重识别常见的 fraktur 单字母下标归一成普通斜体变量。"""
+    match = re.fullmatch(r"([A-Za-z])_\{\\mathfrak\{([A-Za-z])\}\}", latex)
+    if match:
+        return f"{match.group(1)}_{{{match.group(2)}}}"
+    return latex
+
+
+def _retry_inline_formulas(
+    items: list[dict],
+    formulas: dict[str, dict],
+    number_of: dict[str, dict],
+    work_dir: Path,
+    engine: str,
+) -> tuple[dict[str, dict], int, int]:
+    """对清洗失败的单个行内公式做一次无超分重识别。
+
+    首次识别带 espcn_x3 时，b09 的 P_a 会被读成 P_{面}；关闭超分、裁图加
+    白边后能恢复成 P_{mathfrak{a}}。这里只重试“清洗后为空”的公式，不
+    动已经合法的结果，避免 F_a 这类小图被重识别成 F_{mathfrak{g}}。
+    """
+    from PIL import Image
+
+    pending = []
+    for item in items:
+        if item.get("label") != "formula" or not item.get("crop"):
+            continue
+        rid = str(item.get("region_id"))
+        if rid in number_of:
+            continue
+        raw = str((formulas.get(rid) or {}).get("latex") or "")
+        if _sanitize_inline_math(raw):
+            continue
+        pending.append(item)
+    if not pending:
+        return formulas, 0, 0
+
+    retry_dir = work_dir / "retry"
+    retry_dir.mkdir(parents=True, exist_ok=True)
+    crops = []
+    for item in pending:
+        rid = str(item["region_id"])
+        try:
+            image = Image.open(item["crop"]).convert("RGB")
+        except OSError:
+            continue
+        canvas = Image.new("RGB", (image.width + 64, image.height + 64), "white")
+        canvas.paste(image, (32, 32))
+        path = retry_dir / f"{rid}.png"
+        canvas.save(path)
+        crops.append({"id": rid, "image": str(path)})
+    if not crops:
+        return formulas, 0, 0
+
+    print(f"[m1] 行内公式清洗失败，关闭超分重识别 {len(crops)} 个…", flush=True)
+    retried = ocr_formulas(crops, retry_dir, engine=engine, sr="none")
+    recovered = 0
+    for item in pending:
+        rid = str(item["region_id"])
+        result = retried.get(rid) or {}
+        latex = _sanitize_inline_math(str(result.get("latex") or ""))
+        if not latex:
+            continue
+        latex = _normalize_inline_latex(latex)
+        formulas[rid] = {**result, "latex": latex, "retry": True}
+        recovered += 1
+    return formulas, len(crops), recovered
+
+
 def ocr_tables(page_png: Path, layout: dict, work_dir: Path, force: bool = False) -> dict[str, dict]:
     """识别版面里的表格区域（T1：OpenCV 线框 + PP-OCRv6 单元格识别）；返回 region_id -> 结果。"""
     blocks = [item for item in layout.get("items") or [] if item.get("label") == "table"]
     cache = work_dir / f"{page_png.stem}.tables.json"
+    payload = None
     if cache.is_file() and not force:
-        print(f"[m1] 复用表格识别结果 {cache}", flush=True)
-        payload = json.loads(cache.read_text(encoding="utf-8"))
-    elif not blocks:
-        payload = {"items": []}
-    else:
-        layout_path = work_dir / f"{page_png.stem}.layout.json"
-        print(f"[m1] 表格识别（OpenCV 线框 + PP-OCRv6_medium_rec，{len(blocks)} 个）…", flush=True)
-        payload = run_adapter_command(
-            "paddle",
-            "table_ocr",
-            ["--image", str(page_png), "--opt", f"layout={layout_path}"],
-            env_extra=PADDLE_ENV,
-            timeout_s=1800.0,
-        )
-        cache.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+        try:
+            cached = json.loads(cache.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            cached = None
+        if cached is not None and cached.get("schema") == TABLE_CACHE_SCHEMA:
+            print(f"[m1] 复用表格识别结果 {cache}", flush=True)
+            payload = cached
+        else:
+            print("[m1] 表格缓存版本过期，重新识别", flush=True)
+    if payload is None:
+        if not blocks:
+            payload = {"schema": TABLE_CACHE_SCHEMA, "items": []}
+        else:
+            layout_path = work_dir / f"{page_png.stem}.layout.json"
+            print(f"[m1] 表格识别（OpenCV 线框 + PP-OCRv6_medium_rec，{len(blocks)} 个）…", flush=True)
+            payload = run_adapter_command(
+                "paddle",
+                "table_ocr",
+                [
+                    "--image",
+                    str(page_png),
+                    "--opt",
+                    f"layout={layout_path}",
+                    "--opt",
+                    f"math_backfill={1 if TABLE_MATH_BACKFILL else 0}",
+                ],
+                env_extra=PADDLE_ENV,
+                timeout_s=1800.0,
+            )
+            payload["schema"] = TABLE_CACHE_SCHEMA
+            cache.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
     return {str(item.get("id")): item for item in payload.get("items") or []}
 
 
@@ -546,6 +645,76 @@ def _visual_rows(segments: list[dict]) -> list[list[dict]]:
     if current:
         groups.append(current)
     return [sorted(group, key=lambda item: item["box"][0]) for group in groups]
+
+
+def _split_text_by_formulas(
+    text: str,
+    box: tuple[float, float, float, float],
+    formula_boxes: list[tuple[float, float, float, float]],
+) -> list[tuple[float, str]]:
+    """把一个横跨行内公式的 OCR 行框按公式位置切成文字片段。
+
+    涂白后 RapidOCR 通常会在公式两侧断开；但遇到公式贴得很近、或底层模型
+    返回一个覆盖公式的长行框时，整行会被当成一个 piece，公式 anchor 只能
+    排到整段之后。这里按公式框的 x 区间切分，并让公式之后的片段从公式
+    右边界开始参与排序。
+    """
+    if not text or not formula_boxes:
+        return [(box[0], text)]
+    x1, y1, x2, y2 = box
+    width = max(1.0, x2 - x1)
+    cuts = []
+    for fx1, fy1, fx2, fy2 in formula_boxes:
+        if fy2 <= y1 or fy1 >= y2:
+            continue
+        center_x = (fx1 + fx2) / 2.0
+        if not (x1 < center_x < x2):
+            continue
+        cuts.append((max(x1, fx1), min(x2, fx2)))
+    if not cuts:
+        return [(x1, text)]
+    cuts.sort()
+    merged: list[tuple[float, float]] = []
+    for start, end in cuts:
+        if merged and start <= merged[-1][1] + 1.0:
+            merged[-1] = (merged[-1][0], max(merged[-1][1], end))
+        else:
+            merged.append((start, end))
+
+    fragments: list[tuple[float, str]] = []
+    prev = 0
+    cursor_x = x1
+    for start, end in merged:
+        left = int(round(len(text) * (start - x1) / width))
+        left = max(prev, min(len(text), left))
+        # 长框里公式前的留白会让按比例算出的切点偏右；若公式前紧跟标点，
+        # 以标点为界更接近真实阅读位置（本页 F_a 前就是逗号）。
+        for pos in range(left - 1, max(prev, left - 7) - 1, -1):
+            if pos < len(text) and text[pos] in "，,。；;：:、":
+                left = pos + 1
+                break
+        if left > prev:
+            fragments.append((cursor_x, text[prev:left]))
+        # 公式区已被涂白，不占正文字符；下一个文字片段仍从原索引继续。
+        prev = left
+        cursor_x = end
+    if prev < len(text):
+        fragments.append((cursor_x, text[prev:]))
+    return fragments
+
+
+def _join_pieces(pieces: list[tuple[float, str, bool]]) -> str:
+    """按 x 拼接文字/公式，相邻两个公式之间补一个空格，避免 `$a$$b$` 粘连。"""
+    out = ""
+    prev_math = False
+    for _x, text, is_math in sorted(pieces, key=lambda piece: piece[0]):
+        if not text:
+            continue
+        if out and is_math and prev_math:
+            out += " "
+        out += text
+        prev_math = is_math
+    return out
 
 
 def _sanitize_inline_math(latex: str) -> str:
@@ -652,7 +821,7 @@ def assemble(
         for group in _visual_rows(ordered_lines):
             top = min(row["box"][1] for row in group)
             bottom = max(row["box"][3] for row in group)
-            pieces: list[tuple[float, str]] = [(row["box"][0], row["text"]) for row in group]
+            row_formulas: list[tuple[dict, tuple[float, float, float, float], str]] = []
             for item in block_inlines:
                 rid = str(item.get("region_id"))
                 latex = inline_latex.get(rid)
@@ -662,11 +831,18 @@ def assemble(
                 fcy = _center(fbox)[1]
                 if not (top - 6.0 <= fcy <= bottom + 6.0):
                     continue
-                pieces.append((fbox[0], f"${latex}$"))
-                used_inline.add(rid)
+                row_formulas.append((item, fbox, latex))
+            formula_boxes = [fbox for _item, fbox, _latex in row_formulas]
+            pieces: list[tuple[float, str, bool]] = []
+            for row in group:
+                for x, fragment in _split_text_by_formulas(row["text"], row["box"], formula_boxes):
+                    if fragment:
+                        pieces.append((x, fragment, False))
+            for item, fbox, latex in row_formulas:
+                pieces.append((fbox[0], f"${latex}$", True))
+                used_inline.add(str(item.get("region_id")))
                 stats["inline_formulas_with_latex"] += 1
-            pieces.sort(key=lambda piece: piece[0])
-            row_texts.append("".join(piece[1] for piece in pieces))
+            row_texts.append(_join_pieces(pieces))
         text = _join_lines(row_texts)
         if not text:
             continue
@@ -761,6 +937,7 @@ def assemble(
                 "cells": result.get("cells") or [],
                 "markdown": result.get("markdown") or "",
                 "html": result.get("html") or "",
+                "skew_angle": result.get("skew_angle") or 0.0,
                 "ok": ok,
                 "needs_review": not ok,
                 "notes": "" if ok else str(result.get("error") or "表格识别失败"),
@@ -794,7 +971,7 @@ def build_markdown(page: int, blocks: list[dict], stats: dict, meta: dict) -> st
             if markdown:
                 lines.extend([markdown, ""])
             elif block.get("needs_review"):
-                lines.extend([f"<!-- 表格识别失败：{block.get('notes') or '未知原因'} -->", ""])
+                lines.extend([f"> 表格识别失败：{block.get('notes') or '未知原因'}", ""])
         # inline_formula 不在 M1 正文里输出
     return "\n".join(lines).rstrip() + "\n"
 
@@ -903,9 +1080,17 @@ def main() -> int:
         formulas = ocr_formulas(formula_crops, work_dir, engine=args.formula_engine, sr=args.sr)
         formula_cache.write_text(json.dumps(formulas, ensure_ascii=False, indent=2), encoding="utf-8")
 
+    formulas, inline_retried, inline_recovered = _retry_inline_formulas(
+        items, formulas, number_of, work_dir, args.formula_engine
+    )
+    if inline_retried:
+        formula_cache.write_text(json.dumps(formulas, ensure_ascii=False, indent=2), encoding="utf-8")
+
     table_results = ocr_tables(page_png, layout, work_dir, force=args.force)
 
     _, blocks, stats = assemble(layout, text_result, formulas, number_texts, table_results)
+    stats["inline_formulas_retried"] = inline_retried
+    stats["inline_formulas_recovered"] = inline_recovered
     meta = {
         "generated_at": time.strftime("%Y-%m-%d %H:%M:%S"),
         "page": args.page,

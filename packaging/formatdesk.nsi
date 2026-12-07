@@ -5,7 +5,7 @@
 
 !define APP_NAME "FormatDesk"
 !define APP_DISPLAY_NAME "FormatDesk 文档转换台"
-!define APP_VERSION "0.1.2"
+!define APP_VERSION "0.1.4"
 !define APP_PUBLISHER "acemilee"
 !define APP_EXE "FormatDesk.exe"
 !define APP_REG_ROOT "Software\FormatDesk"
@@ -21,7 +21,7 @@ SetCompressor /SOLID lzma
 SetCompressorDictSize 64
 BrandingText "${APP_NAME} ${APP_VERSION}"
 
-VIProductVersion "0.1.2.0"
+VIProductVersion "0.1.4.0"
 VIAddVersionKey "ProductName" "${APP_NAME}"
 VIAddVersionKey "CompanyName" "${APP_PUBLISHER}"
 VIAddVersionKey "FileDescription" "${APP_DISPLAY_NAME} 安装程序"
@@ -54,7 +54,7 @@ FunctionEnd
 Section "FormatDesk" SecMain
   SectionIn RO
   SetOutPath "$INSTDIR"
-  File /r "..\build\package\v0.1.2-02\dist\FormatDesk\*.*"
+  File /r "..\build\package\v0.1.4-01\dist\FormatDesk\*.*"
   File "..\README.md"
   File "..\packaging\LICENSE"
   File "..\packaging\THIRD_PARTY_NOTICES.md"

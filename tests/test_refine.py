@@ -26,7 +26,7 @@ def test_refine_page_19_matches_reference(tmp_path):
     target = tmp_path / "book-p19.md"
     emitted: list[tuple[str, int]] = []
     warnings = refine.convert(BOOK, target, WORKSPACE, lambda label, progress: emitted.append((label, progress)),
-                              page_range=((19, 19),))
+                              page_range="19")
     text = target.read_text(encoding="utf-8")
     assert text.startswith("<!-- page 19 refine -->")
     assert "电容和电感" in text
@@ -38,5 +38,5 @@ def test_refine_page_19_matches_reference(tmp_path):
 def test_refine_requires_workspace(tmp_path):
     with pytest.raises(JobError) as excinfo:
         refine.convert(BOOK, tmp_path / "x.md", None, lambda label, progress: None,
-                       page_range=((19, 19),))
+                       page_range="19")
     assert excinfo.value.kind == "dependency"

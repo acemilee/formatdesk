@@ -33,6 +33,42 @@ def _parse_labels(value: str) -> set[str]:
     return {part.strip() for part in value.split(",") if part.strip()}
 
 
+def _background_color(image: Image.Image, box: tuple[int, int, int, int]) -> tuple[int, int, int]:
+    """取公式框内/周围亮色背景的中位色。
+
+    白色填充会在公式和正文之间留下一个纯白缺口，RapidOCR 有时会把缺口
+    读成 ``M`` 之类的幻觉字符；按纸张底色填充能让 OCR 直接跳过该区域，
+    同时不会把下划线或相邻文字一起吃掉。
+    """
+    x1, y1, x2, y2 = box
+    samples: list[tuple[int, int, int]] = []
+    step = 2
+    # 先取框内亮色像素：公式框通常刚好套住字形，框内的底色比框外一圈更可靠
+    # （本页高亮条只覆盖正文行，框外上下其实是白纸）。
+    for y in range(max(0, y1 + 1), min(image.height, y2), step):
+        for x in range(max(0, x1 + 1), min(image.width, x2), step):
+            r, g, b = image.getpixel((x, y))
+            if 0.299 * r + 0.587 * g + 0.114 * b >= 180:
+                samples.append((r, g, b))
+    if not samples:
+        # 极紧的公式框可能全是笔画，退回框外一圈。
+        pad = 6
+        for y in range(max(0, y1 - pad), min(image.height, y2 + pad), step):
+            for x in range(max(0, x1 - pad), min(image.width, x2 + pad), step):
+                if x1 <= x <= x2 and y1 <= y <= y2:
+                    continue
+                r, g, b = image.getpixel((x, y))
+                if 0.299 * r + 0.587 * g + 0.114 * b >= 180:
+                    samples.append((r, g, b))
+    if not samples:
+        return (255, 255, 255)
+    channels = []
+    for index in range(3):
+        values = sorted(sample[index] for sample in samples)
+        channels.append(values[len(values) // 2])
+    return tuple(channels)  # type: ignore[return-value]
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="mask layout blocks")
     parser.add_argument("--page", required=True)
@@ -44,6 +80,12 @@ def main() -> int:
         help="要涂白的标签（逗号分隔）",
     )
     parser.add_argument("--expand", type=int, default=4, help="外扩像素，盖住细笔画/下标")
+    parser.add_argument(
+        "--fill",
+        choices=("auto", "white"),
+        default="auto",
+        help="填充色：auto 取公式框周围亮色背景，white 固定纯白",
+    )
     parser.add_argument(
         "--keep",
         default="",
@@ -74,7 +116,8 @@ def main() -> int:
         y1 = max(0, y1 - args.expand)
         x2 = min(image.width, x2 + args.expand)
         y2 = min(image.height, y2 + args.expand)
-        draw.rectangle([x1, y1, x2, y2], fill=(255, 255, 255))
+        fill = _background_color(image, (x1, y1, x2, y2)) if args.fill == "auto" else (255, 255, 255)
+        draw.rectangle([x1, y1, x2, y2], fill=fill)
         masked += 1
 
     out_path = Path(args.out)

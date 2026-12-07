@@ -4,7 +4,13 @@ __pycache__/
 .venv/
 build/
 dist/
+*.exe
+*.msi
+*.pdb
 .superpowers/
+
+# 交接压缩包与构建产物，不进入源码仓库。
+/docs/FormatDesk-handover-*.zip
 
 # 本机配置、凭据与临时文件。
 .env
@@ -36,3 +42,6 @@ settings.local.json
 # 样书和验证输入体积较大，只保留可复现脚本，不随仓库发布。
 /验证/*.pdf
 /验证/**/*.pdf
+/docs/实用射频测试和测量.pdf
+/验证/实用射频测试和测量-p19/
+/验证/实用射频测试和测量-p19 (2)/

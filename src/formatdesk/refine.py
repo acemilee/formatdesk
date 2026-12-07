@@ -16,7 +16,9 @@ import subprocess
 import threading
 from pathlib import Path
 
-from formatdesk.tasks import JobError, page_numbers, resolve_page_ranges
+from formatdesk.tasks import (
+    JobError, PageRange, page_numbers, parse_page_range, resolve_page_ranges,
+)
 
 PAGE_SCRIPT = Path("scripts") / "pdf_page_m1.py"
 DPI = 180
@@ -121,10 +123,12 @@ def _run_page(script: Path, python: Path, workspace: Path, source: Path, page: i
     return markdown.read_text(encoding="utf-8").strip()
 
 
-def convert(source: Path, target: Path, workspace: Path | None, emit, page_range=None, log=None,
+def convert(source: Path, target: Path, workspace: Path | None, emit,
+            page_range: str | PageRange | None = None, log=None,
             timeout: float = 1800.0) -> tuple[str, ...]:
     """把 PDF（或其中的页码范围）转成精修 Markdown，写到 target。"""
     log = log or (lambda _: None)
+    source, target = Path(source).resolve(), Path(target).resolve()
     workspace = Path(workspace) if workspace else None
     if not workspace or not workspace.is_dir():
         raise JobError("精修档需要设置 OCR 工作区。", "dependency")
@@ -134,7 +138,8 @@ def convert(source: Path, target: Path, workspace: Path | None, emit, page_range
     python = _orchestrator(workspace)
 
     count = _page_count(source)
-    resolved = resolve_page_ranges(page_range, count) if page_range else None
+    parsed = parse_page_range(page_range) if isinstance(page_range, str) else page_range
+    resolved = resolve_page_ranges(parsed, count) if parsed else None
     pages = page_numbers(resolved, count)
     total = len(pages)
     work = target.parent.parent / "work" / "refine"

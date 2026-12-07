@@ -26,7 +26,7 @@ from formatdesk.ui.style import STYLE, icon
 
 
 TOOL_FIELDS = {
-    "pandoc_path": "Pandoc", "xelatex_path": "XeLaTeX", "edge_path": "Edge", "ocr_model_dir": "OCR 模型",
+    "pandoc_path": "Pandoc", "xelatex_path": "XeLaTeX", "edge_path": "Microsoft Edge", "ocr_model_dir": "OCR 模型",
     "ocr_workspace": "OCR 工作区",
 }
 
@@ -414,6 +414,8 @@ class MainWindow(QMainWindow):
 
     def show_selection(self):
         row = self.selected_row()
+        if row and row.route == "R4" and row.ocr_mode == "精修" and not self.tools.ocr_workspace:
+            self.tools = self.resolve_tools()
         self.filename.setText(row.source.name if row else "尚未选择文件")
         self.filename.setToolTip(str(row.source) if row else "")
         self.target.blockSignals(True)
@@ -519,6 +521,8 @@ class MainWindow(QMainWindow):
         return missing
 
     def check_ready(self, row):
+        if row.route == "R4" and row.ocr_mode == "精修" and not self.tools.ocr_workspace:
+            self.tools = self.resolve_tools()
         if row.route and row.status in ("待转换", "待就绪"):
             missing = self.missing_tools(row)
             row.status = "待就绪" if missing else "待转换"
