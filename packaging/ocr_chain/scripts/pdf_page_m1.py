@@ -69,6 +69,12 @@ MFD_MODEL = ROOT / "models" / "pix2text-mfd-1.5" / "pix2text-mfd-1.5.onnx"
 INLINE_MAX = 16
 INLINE_MIN_WIDTH = 28.0  # 150dpi 像素
 INLINE_MIN_HEIGHT = 18.0
+# 正文行内的小数学符号（如“D为方向性”里的 D、C）宽度不到 28 px；只要它落在
+# 文本行内、且尺寸与行高相符，也允许进入行内公式链，否则会退化成正文文字。
+INLINE_TEXT_MIN_WIDTH = 12.0  # 150dpi 像素
+INLINE_TEXT_MIN_HEIGHT_RATIO = 0.45  # 相对行高
+INLINE_TEXT_MAX_HEIGHT_RATIO = 1.15
+INLINE_TEXT_MAX_WIDTH_RATIO = 1.25
 INLINE_OVERLAP_SKIP = 0.2
 INLINE_MIN_SCORE = 0.35
 INLINE_PAD = 4
@@ -404,6 +410,11 @@ def detect_inline_formulas(page_png: Path, layout: dict, work_dir: Path, dpi: in
         for item in items
         if item.get("label") == "table" and item.get("box")
     ]
+    text_boxes = [
+        _box_of(item)
+        for item in items
+        if item.get("label") in TEXT_LABELS and len(_box_of(item)) == 4
+    ]
     scale = dpi / 150.0
     crops_dir = work_dir / "crops"
     crops_dir.mkdir(parents=True, exist_ok=True)
@@ -420,7 +431,20 @@ def detect_inline_formulas(page_png: Path, layout: dict, work_dir: Path, dpi: in
         if float(det.get("score") or 0.0) < INLINE_MIN_SCORE:
             continue
         if width < INLINE_MIN_WIDTH * scale or height < INLINE_MIN_HEIGHT * scale:
-            continue
+            # 正文行内的小符号：落在文本行内、高度与行高相符才放行，避免把标点、
+            # 上下标碎片也收进来。
+            line = next((text_box for text_box in text_boxes if _inside(_center(box), text_box)), None)
+            if line is None:
+                continue
+            line_height = line[3] - line[1]
+            if (
+                line_height <= 0
+                or width < INLINE_TEXT_MIN_WIDTH * scale
+                or height < line_height * INLINE_TEXT_MIN_HEIGHT_RATIO
+                or height > line_height * INLINE_TEXT_MAX_HEIGHT_RATIO
+                or width > line_height * INLINE_TEXT_MAX_WIDTH_RATIO
+            ):
+                continue
         # 表格内部的数字/符号不是行内公式。表格框很大，IoU 很小，必须用
         # “中心点落在表格内”判断，否则会把整张表的单元格数字塞进 INLINE_MAX。
         if any(_inside(_center(box), table, 0.0) for table in table_boxes):
@@ -539,7 +563,8 @@ def _retry_inline_formulas(
         if rid in number_of:
             continue
         raw = str((formulas.get(rid) or {}).get("latex") or "")
-        if _sanitize_inline_math(raw):
+        allow_single = bool((formulas.get(rid) or {}).get("single_letter_recheck"))
+        if _sanitize_inline_math(raw, allow_single=allow_single):
             continue
         pending.append(item)
     if not pending:
@@ -575,6 +600,105 @@ def _retry_inline_formulas(
         formulas[rid] = {**result, "latex": latex, "retry": True}
         recovered += 1
     return formulas, len(crops), recovered
+
+
+def _box_center(box) -> tuple[float, float]:
+    points = [(float(point[0]), float(point[1])) for point in box if len(point) >= 2]
+    if not points:
+        return 0.0, 0.0
+    return (
+        sum(point[0] for point in points) / len(points),
+        sum(point[1] for point in points) / len(points),
+    )
+
+
+def _recheck_single_letter_inline(
+    items: list[dict],
+    formulas: dict[str, dict],
+    number_of: dict[str, dict],
+    work_dir: Path,
+) -> tuple[dict[str, dict], int]:
+    """单字母行内公式二次复核。
+
+    plus-M 对 ``D``/``C`` 这类单字母会丢字或大小写出错；``_sanitize_inline_math``
+    又会把单字符一律丢弃。这里把候选裁图竖排成一张图，用正文同款 RapidOCR
+    复核一次（只起一个子进程）；复核字母一致时才标记 ``single_letter_recheck``，
+    允许清洗规则放行。
+    """
+    from PIL import Image
+
+    singles: list[tuple[dict, str]] = []
+    for item in items:
+        rid = str(item.get("region_id"))
+        if item.get("label") != "formula" or not item.get("crop") or rid in number_of:
+            continue
+        raw = str((formulas.get(rid) or {}).get("latex") or "")
+        stripped = re.sub(r"\\[A-Za-z]+", "", raw)
+        stripped = re.sub(r"[{}()\[\]\s$]", "", stripped)
+        if re.fullmatch(r"[A-Za-z]", stripped):
+            singles.append((item, stripped))
+    if not singles:
+        return formulas, 0
+
+    recheck_dir = work_dir / "retry"
+    recheck_dir.mkdir(parents=True, exist_ok=True)
+    images: list[tuple[object, int]] = []
+    bands: list[tuple[dict, str, int, int]] = []
+    top = 24
+    width = 0
+    for item, letter in singles:
+        try:
+            image = Image.open(item["crop"]).convert("RGB")
+        except OSError:
+            continue
+        images.append((image, top))
+        bands.append((item, letter, top, top + image.height))
+        width = max(width, image.width)
+        top += image.height + 24
+    if not images:
+        return formulas, 0
+    canvas = Image.new("RGB", (width + 48, top + 24), "white")
+    for image, y0 in images:
+        canvas.paste(image, (24, y0))
+    montage = recheck_dir / "single-letters.png"
+    canvas.save(montage)
+
+    print(f"[m1] 单字母行内公式复核 {len(bands)} 个…", flush=True)
+    result = ocr_number_crop(montage)
+    detected: dict[str, tuple[str, float]] = {}
+    for line in result.get("items") or []:
+        text = str(line.get("text") or "").strip()
+        if not re.fullmatch(r"[A-Za-z]", text):
+            continue
+        _cx, cy = _box_center(line.get("box") or [])
+        for item, _letter, y0, y1 in bands:
+            if y0 - 6 <= cy <= y1 + 6:
+                detected[str(item["region_id"])] = (text, float(line.get("score") or 0.0))
+                break
+
+    changed = 0
+    for item, letter in singles:
+        rid = str(item["region_id"])
+        found = detected.get(rid)
+        chosen = letter
+        extra: dict = {}
+        if found is not None:
+            text, score = found
+            # 只有“同字母、大小写不同”才采用复核结果（D/l 与 D 不算），否则保留
+            # plus-M 的字母，避免把 D 复核成 O 这类新错误。
+            if text.lower() == letter.lower():
+                chosen = text
+            extra = {"recheck_text": text, "recheck_score": round(score, 4)}
+        # 单字母统一写成裸字母：模型常输出 \pmb{I}、\mathrm{D} 这类带样式的
+        # 结果，既不是单字符（能绕过清洗）又会渲染成粗体/错误样式。
+        formulas[rid] = {
+            **(formulas.get(rid) or {}),
+            "latex": chosen,
+            "single_letter_recheck": True,
+            **extra,
+        }
+        changed += 1
+    return formulas, changed
 
 
 def ocr_tables(page_png: Path, layout: dict, work_dir: Path, force: bool = False) -> dict[str, dict]:
@@ -718,14 +842,20 @@ def _join_pieces(pieces: list[tuple[float, str, bool]]) -> str:
     return out
 
 
-def _sanitize_inline_math(latex: str) -> str:
-    """过滤行内公式的误检/杂讯：单字符、括号字母、纯文本、中文混入一律丢弃。"""
+def _sanitize_inline_math(latex: str, allow_single: bool = False) -> str:
+    """过滤行内公式的误检/杂讯：单字符、括号字母、纯文本、中文混入一律丢弃。
+
+    ``allow_single`` 只给 ``_recheck_single_letter_inline`` 复核通过的
+    “D/I/C”这类单个拉丁字母用，其余路径保持原严格规则。
+    """
     latex = str(latex or "").strip().strip("$").strip()
     latex = latex.rstrip("，,；;。.").strip()
     if not latex or len(latex) > 80 or "\n" in latex or re.search(r"[\u4e00-\u9fff]", latex):
         return ""
     bare = re.sub(r"\\left|\\right|\\bigl|\\bigr|\\Bigl|\\Bigr|\\middle", "", latex)
     bare = re.sub(r"[{}()\[\]\s]", "", bare)
+    if allow_single and re.fullmatch(r"[A-Za-z]", bare):
+        return latex
     if re.fullmatch(r"[A-Za-z0-9]", bare):
         return ""
     if re.fullmatch(r"[0-9A-Za-z.]+", latex):
@@ -969,7 +1099,9 @@ def assemble(
         if number_of.get(formula["region_id"]) is not None:
             continue
         result = formulas.get(formula["region_id"]) or {}
-        latex = _sanitize_inline_math(str(result.get("latex") or ""))
+        latex = _sanitize_inline_math(
+            str(result.get("latex") or ""), allow_single=bool(result.get("single_letter_recheck"))
+        )
         ok, _reason = _sanity_check_latex(latex)
         if ok and len(latex) <= 80 and "\n" not in latex:
             inline_latex[formula["region_id"]] = latex
@@ -1387,10 +1519,11 @@ def main() -> int:
             formulas.update(table_formulas)
         formula_cache.write_text(json.dumps(formulas, ensure_ascii=False, indent=2), encoding="utf-8")
 
+    formulas, inline_single = _recheck_single_letter_inline(items, formulas, number_of, work_dir)
     formulas, inline_retried, inline_recovered = _retry_inline_formulas(
         items, formulas, number_of, work_dir, args.formula_engine
     )
-    if inline_retried:
+    if inline_single or inline_retried:
         formula_cache.write_text(json.dumps(formulas, ensure_ascii=False, indent=2), encoding="utf-8")
 
     table_results = ocr_tables(page_png, layout, work_dir, force=args.force)
@@ -1420,6 +1553,7 @@ def main() -> int:
     stats["figures_cropped"] = sum(1 for block in blocks if block.get("type") == "figure" and block.get("image"))
     stats["inline_formulas_retried"] = inline_retried
     stats["inline_formulas_recovered"] = inline_recovered
+    stats["inline_formulas_single_rechecked"] = inline_single
     stats["table_formula_crops"] = len(table_formula_crops)
     meta = {
         "generated_at": time.strftime("%Y-%m-%d %H:%M:%S"),
