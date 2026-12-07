@@ -733,6 +733,14 @@ def _sanitize_inline_math(latex: str) -> str:
     return latex
 
 
+_CJK_RUN_RE = re.compile(r"[\u4e00-\u9fff]+")
+
+
+def _latex_with_cjk_text(latex: str) -> str:
+    """公式里夹带的中文（如“总的不确定度 = …”）包进 \\text{}，避免 LaTeX 报错。"""
+    return _CJK_RUN_RE.sub(lambda match: r"\text{" + match.group(0) + "}", latex)
+
+
 def _md_cell(text: str) -> str:
     return str(text).replace("|", "\\|")
 
@@ -783,10 +791,12 @@ def _backfill_table_formulas(
     skew_angle: float,
     formulas_items: list[dict],
     formulas: dict[str, dict],
+    row_map: list[int] | None = None,
 ) -> int:
     """把表格区域内已识别的公式 LaTeX 写回对应单元格，返回回填格数。
 
     公式框是页面坐标，单元格框是去倾斜后的表内坐标，先换算再按格心兜底匹配。
+    row_map 为表格行展开后的映射（原行号 -> 输出起始行号），没有展开时为恒等。
     """
     if not grid or not cells or len(table_box) != 4:
         return 0
@@ -829,6 +839,8 @@ def _backfill_table_formulas(
             target = best
         row = int(target.get("row") or 0)
         col = int(target.get("col") or 0)
+        if row_map is not None and 0 <= row < len(row_map):
+            row = int(row_map[row])
         if 0 <= row < len(grid) and 0 <= col < len(grid[row]):
             grid[row][col] = f"${latex}$"
             applied += 1
@@ -896,6 +908,46 @@ def assemble(
             }
         )
 
+    # 图块：把 image 区域和紧随其下的图题配对，正文输出原书裁图（图题不再单独成段）。
+    def _caption_text(block_id: str) -> str:
+        rows = lines_by_block.get(block_id) or []
+        ordered = sorted(rows, key=lambda row: (row["box"][1], row["box"][0]))
+        return "".join(str(row.get("text") or "").strip() for row in ordered)
+
+    figure_pairs: list[dict] = []
+    consumed_titles: set[str] = set()
+    image_items = [
+        item for item in items
+        if item.get("label") == "image" and len(_box_of(item)) == 4
+    ]
+    figure_titles = [
+        item for item in items
+        if item.get("label") == "figure_title" and len(_box_of(item)) == 4
+    ]
+    for image in image_items:
+        ibox = _box_of(image)
+        title = None
+        best_gap = 1e9
+        for candidate in figure_titles:
+            if candidate["region_id"] in consumed_titles:
+                continue
+            tbox = _box_of(candidate)
+            center = _center(tbox)
+            if center[1] < ibox[3] - 10:
+                continue
+            if tbox[0] < ibox[0] - 80 or tbox[2] > ibox[2] + 80:
+                continue
+            gap = center[1] - ibox[3]
+            if gap > 200:
+                continue
+            if gap < best_gap:
+                title, best_gap = candidate, gap
+        caption = ""
+        if title is not None:
+            consumed_titles.add(title["region_id"])
+            caption = _caption_text(title["region_id"])
+        figure_pairs.append({"image": image, "caption": caption})
+
     inline_latex: dict[str, str] = {}
     inline_items: list[dict] = []
     for formula in formulas_items:
@@ -908,9 +960,54 @@ def assemble(
             inline_latex[formula["region_id"]] = latex
             inline_items.append(formula)
 
+    # 无编号但实际是行间公式的块：超长或含中文（如“总的不确定度 = …”）时行内
+    # 清洗会把它清空；这类块按行间公式保留，避免整条公式从正文消失。
+    display_latex: dict[str, str] = {}
+    text_boxes = [_box_of(block) for block in text_blocks if len(_box_of(block)) == 4]
+    content_width = 0.0
+    if text_boxes:
+        content_width = max(box[2] for box in text_boxes) - min(box[0] for box in text_boxes)
+    table_boxes = [
+        _box_of(item) for item in items
+        if item.get("label") == "table" and len(_box_of(item)) == 4
+    ]
+    image_boxes = [
+        _box_of(item) for item in items
+        if item.get("label") == "image" and len(_box_of(item)) == 4
+    ]
+
+    def _in_region(item: dict, regions: list[tuple[float, float, float, float]]) -> bool:
+        box = _box_of(item)
+        if len(box) != 4 or not regions:
+            return False
+        point = _center(box)
+        return any(_inside(point, region) for region in regions)
+
+    for formula in formulas_items:
+        region_id = formula["region_id"]
+        if number_of.get(region_id) is not None or region_id in inline_latex:
+            continue
+        raw = str((formulas.get(region_id) or {}).get("latex") or "").strip()
+        if not raw:
+            continue
+        ok, _reason = _sanity_check_latex(raw)
+        if not ok:
+            continue
+        box = _box_of(formula)
+        if len(box) != 4:
+            continue
+        if content_width and (box[2] - box[0]) < content_width * 0.30:
+            continue
+        # 表格内部与图片内部的公式已由表格回填/图块处理，不在这里重复输出。
+        if _in_region(formula, table_boxes) or _in_region(formula, image_boxes):
+            continue
+        display_latex[region_id] = _latex_with_cjk_text(raw)
+
     used_inline: set[str] = set()
     blocks: list[dict] = []
     for block in text_blocks:
+        if block["region_id"] in consumed_titles:
+            continue
         lines = lines_by_block.get(block["region_id"]) or []
         if not lines:
             continue
@@ -969,6 +1066,24 @@ def assemble(
         region_id = formula["region_id"]
         fbox = _box_of(formula)
         number = number_of.get(region_id)
+        if number is None and region_id in display_latex:
+            stats["display_formulas"] += 1
+            stats["unnumbered_display_formulas"] = stats.get("unnumbered_display_formulas", 0) + 1
+            blocks.append(
+                {
+                    "region_id": region_id,
+                    "label": "formula",
+                    "type": "display_formula",
+                    "box": formula.get("box"),
+                    "engine": "PP-FormulaNet_plus-M",
+                    "latex": display_latex[region_id],
+                    "number": "",
+                    "score": formula.get("score"),
+                    "needs_review": False,
+                    "notes": "无编号公式，按行间公式保留",
+                }
+            )
+            continue
         if number is None:
             stats["inline_formulas"] += 1
             blocks.append(
@@ -1035,6 +1150,7 @@ def assemble(
             result.get("skew_angle") or 0.0,
             formulas_items,
             formulas,
+            result.get("row_map"),
         )
         if math_cells:
             stats["table_math_cells"] = stats.get("table_math_cells", 0) + math_cells
@@ -1055,6 +1171,25 @@ def assemble(
                 "ok": ok,
                 "needs_review": not ok,
                 "notes": "" if ok else str(result.get("error") or "表格识别失败"),
+            }
+        )
+
+    # 图块：markdown 里输出原书裁图；图片文件路径由 main 裁剪后回填。
+    stats["figures"] = 0
+    for pair in figure_pairs:
+        image = pair["image"]
+        stats["figures"] += 1
+        blocks.append(
+            {
+                "region_id": image.get("region_id"),
+                "label": "image",
+                "type": "figure",
+                "box": image.get("box"),
+                "caption": pair["caption"],
+                "image": "",
+                "engine": "pdf-render",
+                "needs_review": False,
+                "notes": "",
             }
         )
 
@@ -1086,6 +1221,13 @@ def build_markdown(page: int, blocks: list[dict], stats: dict, meta: dict) -> st
                 lines.extend([markdown, ""])
             elif block.get("needs_review"):
                 lines.extend([f"> 表格识别失败：{block.get('notes') or '未知原因'}", ""])
+        elif block["type"] == "figure":
+            image = block.get("image") or ""
+            caption = block.get("caption") or ""
+            if image:
+                lines.extend([f"![{caption or '图'}]({image})", ""])
+            elif caption:
+                lines.extend([caption, ""])
         # inline_formula 不在 M1 正文里输出
     return "\n".join(lines).rstrip() + "\n"
 
@@ -1236,6 +1378,28 @@ def main() -> int:
     table_results = ocr_tables(page_png, layout, work_dir, force=args.force)
 
     _, blocks, stats = assemble(layout, text_result, formulas, number_texts, table_results)
+    figure_dir = out_dir / "images"
+    figure_index = 0
+    for block in blocks:
+        if block.get("type") != "figure":
+            continue
+        figure_index += 1
+        box = block.get("box") or []
+        target = figure_dir / f"page-{args.page:04d}-fig-{figure_index:02d}.png"
+        try:
+            if len(box) != 4:
+                raise ValueError("图块坐标无效")
+            from PIL import Image
+
+            figure_dir.mkdir(parents=True, exist_ok=True)
+            with Image.open(page_png) as page_image:
+                x1, y1, x2, y2 = [int(round(float(value))) for value in box]
+                page_image.crop((x1, y1, x2, y2)).save(target)
+            block["image"] = f"images/{target.name}"
+        except Exception as exc:  # 裁图失败时退化为只输出图题
+            print(f"[m1] 图片裁剪失败 {block.get('region_id')}: {exc}", flush=True)
+            block["image"] = ""
+    stats["figures_cropped"] = sum(1 for block in blocks if block.get("type") == "figure" and block.get("image"))
     stats["inline_formulas_retried"] = inline_retried
     stats["inline_formulas_recovered"] = inline_recovered
     stats["table_formula_crops"] = len(table_formula_crops)

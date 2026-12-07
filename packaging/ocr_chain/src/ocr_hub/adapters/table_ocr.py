@@ -403,35 +403,111 @@ def _prepare_cell(crop, border: int = 8):
     return cv2.cvtColor(binary, cv2.COLOR_GRAY2BGR)
 
 
-def _recognize_cells(image, rects: list[dict], table_box: tuple[int, int], pad: int = 6) -> list[str]:
-    """把每个单元格裁出来，一次批量识别。"""
+def _cell_line_crops(cell_image):
+    """把单元格按文本行切开；只有一行时返回整格。
+
+    PP-OCRv6_medium_rec 是单行识别器：像表 7.2 中“实际天线 VSWR / VSWR 测量
+    范围 / VSWR 测量误差”这种同一大格里的多行文字，整格送入会得到乱码。
+    这里用行投影切出每个文本行，逐行识别后再按子行输出。
+    """
+    import cv2
+
+    if cell_image.ndim == 3:
+        gray = cv2.cvtColor(cell_image, cv2.COLOR_BGR2GRAY)
+    else:
+        gray = cell_image
+    _, binary = cv2.threshold(gray, 0, 255, cv2.THRESH_BINARY_INV + cv2.THRESH_OTSU)
+    height, width = binary.shape
+    if height < 8 or width < 8:
+        return [cell_image]
+    ink = (binary > 0).sum(axis=1) >= 2
+    bands: list[tuple[int, int]] = []
+    start = None
+    blank = 0
+    for y in range(height):
+        if ink[y]:
+            if start is None:
+                start = y
+            blank = 0
+        elif start is not None:
+            blank += 1
+            if blank >= 4:  # 4 px 以上的空白才算换行，避免把 i 的点、标点切走
+                bands.append((start, y - blank + 1))
+                start = None
+    if start is not None:
+        bands.append((start, height))
+    bands = [(top, bottom) for top, bottom in bands if bottom - top >= 6]
+    if len(bands) <= 1:
+        return [cell_image]
+    return [
+        cell_image[max(0, top - 3) : min(height, bottom + 3), :] for top, bottom in bands
+    ]
+
+
+def _prediction_text(result) -> str:
+    payload = getattr(result, "json", None) or {}
+    res = payload.get("res") or {}
+    return _clean_cell_text(str(res.get("rec_text") or ""))
+
+
+def _recognize_cells(
+    image, rects: list[dict], table_box: tuple[int, int], pad: int = 6
+) -> list[list[str]]:
+    """逐格裁图并按文本行切开，再一次性批量识别；返回每格的行文本列表。"""
     ox, oy = table_box
-    crops = []
+    cell_line_crops: list[list] = []
+    flat: list = []
     for rect in rects:
         x1 = max(0, ox + rect["x1"] + pad)
         x2 = min(image.shape[1], ox + rect["x2"] - pad)
         y1 = max(0, oy + rect["y1"] + pad)
         y2 = min(image.shape[0], oy + rect["y2"] - pad)
         if x2 - x1 < 4 or y2 - y1 < 4:
-            crops.append(None)
+            cell_line_crops.append([])
             continue
-        crops.append(_prepare_cell(image[y1:y2, x1:x2].copy()))
-    valid = [crop for crop in crops if crop is not None]
-    texts: list[str] = [""] * len(crops)
-    if not valid:
-        return texts
+        cell = image[y1:y2, x1:x2].copy()
+        crops = [_prepare_cell(part) for part in _cell_line_crops(cell)]
+        cell_line_crops.append(crops)
+        flat.extend(crops)
+    if not flat:
+        return [[] for _ in rects]
     recognizer = _get_recognizer()
-    results = recognizer.predict(valid, batch_size=8)
+    results = recognizer.predict(flat, batch_size=8)
+    texts = [
+        _prediction_text(results[index]) if index < len(results) else ""
+        for index in range(len(flat))
+    ]
+    per_cell: list[list[str]] = []
     cursor = 0
-    for index, crop in enumerate(crops):
-        if crop is None:
-            continue
-        result = results[cursor] if cursor < len(results) else None
-        cursor += 1
-        payload = getattr(result, "json", None) or {}
-        res = payload.get("res") or {}
-        texts[index] = _clean_cell_text(str(res.get("rec_text") or ""))
-    return texts
+    for crops in cell_line_crops:
+        per_cell.append(texts[cursor : cursor + len(crops)])
+        cursor += len(crops)
+    return per_cell
+
+
+def _band_has_vertical_line(
+    binary, xs: list[int], ys: list[int], column: int, row: int, ratio: float = 0.85
+) -> bool:
+    """检查某一行的竖直格线 x=xs[column] 在该行带内是否真实存在（合并表头判断）。
+
+    去倾斜后的线可能有 1–4 px 的横向漂移，所以在 ±4 px 内取“整列着墨比例”的最大值；
+    真实格线接近 1.0，合并表头处只有文字笔画（<0.5）。
+    """
+    if column <= 0 or column >= len(xs) - 1:
+        return True
+    top, bottom = ys[row], ys[row + 1]
+    x = xs[column]
+    if bottom - top < 6:
+        return True
+    band = binary[top + 2 : bottom - 2, :]
+    if band.shape[0] < 4:
+        return True
+    best = 0.0
+    for offset in range(-4, 5):
+        xx = x + offset
+        if 0 <= xx < band.shape[1]:
+            best = max(best, float((band[:, xx] > 0).mean()))
+    return best >= ratio
 
 
 def recognize_table(page_image, gray, block: dict, math_backfill: bool = False) -> dict:
@@ -457,18 +533,83 @@ def recognize_table(page_image, gray, block: dict, math_backfill: bool = False) 
     rects = cell_rects(xs, ys, binary.shape[1], binary.shape[0])
     if len(xs) < 2 or len(ys) < 2 or not rects:
         raise RuntimeError(f"未检测到表格格线（竖线 {len(xs)} 条，横线 {len(ys)} 条）")
-    texts = _recognize_cells(crop_image, rects, (0, 0))
+    line_texts = _recognize_cells(crop_image, rects, (0, 0))
+    texts = ["".join(lines) for lines in line_texts]
     math_stats = {"enabled": False, "candidates": 0, "applied": 0, "rejected": 0}
     if math_backfill:
         math_stats = _backfill_header_math(crop_image, rects, texts, (0, 0))
-    rows = max(rect["row"] for rect in rects) + 1
-    cols = max(rect["col"] for rect in rects) + 1
-    grid = [["" for _ in range(cols)] for _ in range(rows)]
-    cells = []
+    rows = len(ys) - 1
+    cols = len(xs) - 1
+    index_of = {(rect["row"], rect["col"]): index for index, rect in enumerate(rects)}
+
+    # 合并表头：某行带内竖线不存在时，右格并入左格（如“指”+“标”→“指标”）。
+    cell_lines: dict[tuple[int, int], list[str]] = {
+        key: list(line_texts[index]) for key, index in index_of.items()
+    }
+    # 表头数学回填（如“温度系数F”→“$F_{t}$”）只改了 texts，这里以回填结果为准。
+    for key, index in index_of.items():
+        if texts[index] and texts[index] != "".join(line_texts[index]):
+            cell_lines[key] = [texts[index]]
+    merged_cells: set[tuple[int, int]] = set()
+    for row in range(rows):
+        for column in range(1, cols):
+            if (row, column) not in cell_lines:
+                continue
+            if _band_has_vertical_line(binary, xs, ys, column, row):
+                continue
+            if (row, column - 1) in merged_cells:
+                continue
+            left = cell_lines.get((row, column - 1))
+            right = cell_lines.pop((row, column), [])
+            cell_lines[(row, column - 1)] = ["".join((left or []) + right)]
+            merged_cells.add((row, column))
+
+    # 多行单元格展开成多个子行（数据块内多行文字），回填过公式的行保持单行。
+    output_grid: list[list[str]] = []
+    row_map: list[int] = []
+    expanded = False
+    for row in range(rows):
+        columns_lines: list[list[str]] = []
+        backfilled: dict[int, str] = {}
+        for column in range(cols):
+            if (row, column) in merged_cells:
+                columns_lines.append([])
+                continue
+            lines = cell_lines.get((row, column), [])
+            columns_lines.append(lines)
+            index = index_of.get((row, column))
+            if index is not None and texts[index].startswith("$"):
+                backfilled[column] = texts[index]
+        max_lines = max((len(lines) for lines in columns_lines), default=0)
+        row_map.append(len(output_grid))
+        if max_lines > 1 and not backfilled:
+            expanded = True
+            for line_index in range(max_lines):
+                output_grid.append(
+                    [
+                        lines[line_index] if line_index < len(lines) else ""
+                        for lines in columns_lines
+                    ]
+                )
+        else:
+            output_grid.append(
+                [
+                    backfilled.get(
+                        column,
+                        "<br>".join(lines) if len(lines) > 1 else (lines[0] if lines else ""),
+                    )
+                    for column, lines in enumerate(columns_lines)
+                ]
+            )
+
+    rows = len(output_grid)
+    grid = output_grid
     origin_x = 0 if skew else x1
     origin_y = 0 if skew else y1
+    cells = []
     for rect, text in zip(rects, texts):
-        grid[rect["row"]][rect["col"]] = text
+        if (rect["row"], rect["col"]) in merged_cells:
+            text = ""
         cells.append(
             {
                 "row": rect["row"],
@@ -489,6 +630,8 @@ def recognize_table(page_image, gray, block: dict, math_backfill: bool = False) 
         "cells": cells,
         "rows": rows,
         "cols": cols,
+        "row_map": row_map,
+        "expanded": expanded,
         "markdown": md,
         "html": html,
         "grid_lines": {"x": xs, "y": ys},
@@ -523,6 +666,8 @@ def run(args) -> dict:
                 "cols": result["cols"],
                 "grid": result["grid"],
                 "cells": result["cells"],
+                "row_map": result.get("row_map"),
+                "expanded": bool(result.get("expanded")),
                 "markdown": result["markdown"],
                 "html": result["html"],
                 "grid_lines": result["grid_lines"],
