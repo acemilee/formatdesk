@@ -21,16 +21,6 @@
 - **许可**：整包 AGPL-3.0-or-later（EbookLib + PyMuPDF）；`packaging/THIRD_PARTY_NOTICES.md` 仍漏列 PyMuPDF/RapidOCR/onnxruntime/OpenCV/numpy 等，对外分发前补齐。MFD 模型卡 MIT，但权重派生自 AGPL-3.0 上游，需复核。
 - **冻结基线（历史）**：`docs/基线-第15-25页-2026-12-04.md` 记录的是“R4 正文 OCR + 可选公式层 + R4T”旧架构的五维指标（11 页 31.1 s 仅 OCR；31/39/40.9 s 等）。其中公式层/R4T 已删除，该目录 `build/qa/baseline-current/` 保留作历史对照，**不得覆盖**；速读正文部分仍可作回归参考。
 
-## L4 图表精确切割（2026-12-07，本地补丁，未入上游发布）
-
-- **范围**：只做图表“区域框 + 裁图 + 位置信息 + 图片引用”，不做单元格/内容识别、不重建表格、不新增版面模型；用现有 table_ocr 线框检测精修表格边界。
-- **改动**：`packaging/ocr_chain/scripts/pdf_page_m1.py` 增图表分支；新增 `packaging/ocr_chain/scripts/detect_chart_regions.py`（纯 cv2/numpy，运行于支持目录 `envs/rapidocr`）；支持目录 `C:\Users\xywu\AppData\Local\FormatDesk\ocr-support\scripts` 已同步同哈希。
-- **输出**：`figures/p<page>-table-N.png|figure-N.png`、`<stem>.charts.json`、`.blocks.jsonl` 中表格块增 `image/image_box/image_refined`、图新增 `figure_image` 块；MD 输出 `![表格 …]`/`![图 …]` + `<!-- chart page= dpi= kind= box= refined= -->`，原 GFM 表格保留在 blocks.jsonl 作回退。
-- **验收**：第 24 页 2 表（`p0024-table-1/2.png`，grid 9×3/9×4 线，caption b14/b16），源码 84 s / 冻结 exe 73.9 s、`chart_refs=4`；第 15 页 1 图（`p0015-figure-1.png`，ink，caption b10）27.8 s；第 19 页回归无图表、MD 不变。
-- **边界**：仅认版面 `table/figure/image` 标签；无线框表退墨迹 bbox 再退版面框；caption 只按就近关联；`figures/` 为相对 MD 的引用；未重打 NSIS、未 push。
-- **手工冻结验证坑**：`--worker` 请求的 tools 必须给 `ocr_model_dir`（速读）与 `ocr_workspace`（精修），否则分别报“未找到模型/未设置工作区”。
-- **产物图片引用修复（2026-12-07）**：`src/formatdesk/refine.py` 在拼接多页后把页面 MD 引用的本地图片（`figures/`、`images/` 等）按原相对路径复制到产物目录；新增 `tests/test_refine_refs.py`（2 例：保留子目录、拒绝越界）。此前只写 MD 不复制图片，GUI 发布校验报“产物中的图片引用无效：figures/p0024-table-1.png”。本机 exe 已重建为 **13,224,883 B SHA-256 `10A24369F021EA0135E478D8CD7F5AA8075E35DC45B7511500FEAB7999439A5A`**（`.prev`=13,223,784/`F4FA724C…`）；冻结精修第 24 页 82 s、result 含 2 张 `figures/*.png`，`publish_result` 校验通过。
-
 ## 复验入口（本机）
 
 ```powershell
@@ -53,3 +43,9 @@ pwsh -File dependencies\bootstrap-ocr-support.ps1 -SupportDir F:\formatdesk\ocr-
 - 新机器接管、OCR 方案、模型清单、接管步骤与排查：**[NEW-MACHINE.md](NEW-MACHINE.md)**。
 - 迁移包依赖事实：`dependencies/versions.txt`、`models.txt`、`BUILD.md`、`requirements-*.txt`；链路源码快照：`packaging/ocr_chain/`。
 - 更早版本与踩坑：`docs/验收记录.md`、`docs/lessons.md`；公式逐式验收：`docs/v0.1.2-公式逐式验收.md`；OCR 模式定义：`docs/OCR模式-定义与取舍.md`。
+
+## 本机记录（2026-12-07，本地未推送）
+
+- 已 `git revert a6d110b`：删除本会话新增的“图表精确切割/表格裁图”本地补丁（`detect_chart_regions.py`、`pdf_page_m1.py` 图表分支、`figures/` 图片引用），恢复上游 v0.1.4 行为：表格由 `table_ocr` 线框+单元格 OCR 重建为 GFM Markdown，不输出裁图。
+- 保留 `9ea6c20` 的 `refine.py` 图片引用复制逻辑（无图片引用时为空操作）。
+- 本机支持目录 `C:\Users\xywu\AppData\Local\FormatDesk\ocr-support`，脚本已恢复为官方 v0.1.4 版本。
