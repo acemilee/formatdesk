@@ -1,0 +1,28 @@
+#!/bin/sh
+# 上游对齐防漂移：提交前检查本仓库是否偏离官方基线（packaging/upstream_baseline.json）。
+# 有未登记漂移时阻止提交。绕过（仅紧急情况）：git commit --no-verify
+set -u
+
+python_bin=""
+for candidate in python python3 py; do
+    if command -v "$candidate" >/dev/null 2>&1; then
+        python_bin="$candidate"
+        break
+    fi
+done
+
+if [ -z "$python_bin" ]; then
+    echo "[upstream-guard] 未找到 python，跳过上游基线检查；请安装 Python 并手动运行："
+    echo "  python -B packaging/check_upstream_alignment.py --strict"
+    exit 0
+fi
+
+if ! "$python_bin" -B packaging/check_upstream_alignment.py --strict; then
+    echo
+    echo "[upstream-guard] 检测到未登记的上游基线漂移，提交已阻止。"
+    echo "  处理方式："
+    echo "    1) 恢复官方文件（git checkout <baseline> -- <path>）；或"
+    echo "    2) 在 packaging/upstream_local_patches.json 登记：kind/path/reason/approved_by/date/commit。"
+    echo "  规则见 docs/UPSTREAM-POLICY.md。"
+    exit 1
+fi

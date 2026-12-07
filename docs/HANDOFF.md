@@ -26,6 +26,8 @@
 ```powershell
 $py = 'F:\formatdesk\.venv\Scripts\python.exe'
 $env:PYTHONPATH = (Resolve-Path src).Path
+# 0) 上游对齐（0 漂移应通过；安装钩子后每次提交自动检查）
+& $py -B packaging/check_upstream_alignment.py --strict
 # 1) 定向单测（约 20 s，应全绿）
 & $py -B -m pytest -q -p no:cacheprovider tests/test_tasks.py tests/test_routes.py tests/test_ocr_workspace.py
 # 2) 精修外部链路（需支持目录与样书，约 70 s）
@@ -46,6 +48,15 @@ pwsh -File dependencies\bootstrap-ocr-support.ps1 -SupportDir F:\formatdesk\ocr-
 
 ## 本机记录（2026-12-07，本地未推送）
 
-- 已 `git revert a6d110b`：删除本会话新增的“图表精确切割/表格裁图”本地补丁（`detect_chart_regions.py`、`pdf_page_m1.py` 图表分支、`figures/` 图片引用），恢复上游 v0.1.4 行为：表格由 `table_ocr` 线框+单元格 OCR 重建为 GFM Markdown，不输出裁图。
-- 保留 `9ea6c20` 的 `refine.py` 图片引用复制逻辑（无图片引用时为空操作）。
-- 本机支持目录 `C:\Users\xywu\AppData\Local\FormatDesk\ocr-support`，脚本已恢复为官方 v0.1.4 版本。
+- **事故与回退**：会话中曾新增上游 v0.1.4 不存在的“图表精确切割”本地补丁（`a6d110b`：`detect_chart_regions.py`、`pdf_page_m1.py` 图表分支、表格改为 `figures/` 裁图引用），用户指出后已 `git revert a6d110b` → `567c4d7`，恢复官方行为：表格由 `table_ocr` 线框+单元格 OCR 重建为 GFM Markdown，不输出裁图。
+- **同时回退**：`git revert 9ea6c20` → `2b0b5ef`（移除 `refine.py` 的图片复制与 `test_refine_refs.py`）；支持目录 `C:\Users\xywu\AppData\Local\FormatDesk\ocr-support` 的 `scripts/pdf_page_m1.py` 已恢复官方版本（45,905 B，SHA-256 `E4A50581…`，与官方 zip 差异仅 CRLF）。
+- **冻结验证**：第 24 页精修 74.2 s、MD 1,647 B、GFM 表格（`| 温度/℃ | 温度系数$F_{t}$ |`），无 `![`/`figures/`/`<!-- chart`。
+
+## 上游对齐机制（2026-12-07 起）
+
+- **一句话**：`packaging/upstream_baseline.json` 冻结官方 v0.1.4 全部受控文件（77 个，LF 归一化 SHA-256）；任何未在 `packaging/upstream_local_patches.json` 登记的偏离都会被 `packaging/check_upstream_alignment.py --strict` 判为失败，并被 `.githooks/pre-commit` 阻止提交。
+- **启用**：`powershell -ExecutionPolicy Bypass -File scripts/install-git-hooks.ps1 -Apply`（设置 `core.hooksPath=.githooks`；默认只打印命令）。
+- **规则与提案模板**：`docs/UPSTREAM-POLICY.md`。
+- **测试**：`tests/test_upstream_alignment.py`（基线一致、覆盖核心文件、白名单可追溯、官方脚本不含裁图标记）。
+- **升级上游**：`python -B packaging/check_upstream_alignment.py --write-baseline --upstream-dir <解包目录> --version vX.Y.Z --source-zip <zip SHA-256>`，并在 HANDOFF 记录。
+

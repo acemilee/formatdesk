@@ -1,0 +1,5 @@
+{
+  "schema": 1,
+  "note": "本地改动白名单。升级或新增任何本地补丁时必须逐条登记；字段缺失会被 --strict 判为失败。kind 取值：added / modified / missing。",
+  "patches": []
+}
