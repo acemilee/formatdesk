@@ -71,6 +71,8 @@ INLINE_MIN_HEIGHT = 18.0
 INLINE_OVERLAP_SKIP = 0.2
 INLINE_MIN_SCORE = 0.35
 INLINE_PAD = 4
+CHART_DETECT_SCRIPT = ROOT / "scripts" / "detect_chart_regions.py"
+CHART_LABELS = {"table", "figure", "image", "chart"}
 
 
 def _no_window_kwargs() -> dict:
@@ -948,9 +950,57 @@ def assemble(
     return "", blocks, stats
 
 
+def detect_chart_regions(
+    page_png: Path,
+    layout: dict,
+    work_dir: Path,
+    out_dir: Path,
+    dpi: int,
+    page: int,
+    force: bool = False,
+) -> dict:
+    """只检测图表区域并裁图（不做单元格/内容识别）。"""
+    layout_path = work_dir / f"{page_png.stem}.layout.json"
+    charts_path = work_dir / f"{page_png.stem}.charts.json"
+    if charts_path.is_file() and not force:
+        print(f"[m1] 复用图表切割 {charts_path}", flush=True)
+        return json.loads(charts_path.read_text(encoding="utf-8"))
+    chart_items = [
+        item for item in layout.get("items") or []
+        if str(item.get("label") or "") in CHART_LABELS and item.get("box")
+    ]
+    if not chart_items or not layout_path.is_file():
+        return {"items": [], "counts": {"table": 0, "figure": 0}}
+    print(f"[m1] 图表区域切割（{len(chart_items)} 个版面框，线框精修，仅裁图不识别）…", flush=True)
+    proc = subprocess.run(
+        [
+            str(RAPIDOCR_PY),
+            str(CHART_DETECT_SCRIPT),
+            "--page", str(page_png),
+            "--layout", str(layout_path),
+            "--out", str(charts_path),
+            "--figures-dir", str(out_dir / "figures"),
+            "--dpi", str(dpi),
+            "--page-number", str(page),
+        ],
+        cwd=str(ROOT),
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=300,
+        **_no_window_kwargs(),
+    )
+    if proc.returncode != 0:
+        print(f"[m1] 图表切割失败：{proc.stderr[-500:]}", flush=True)
+        return {"items": [], "counts": {"table": 0, "figure": 0}, "error": proc.stderr[-500:]}
+    return json.loads(charts_path.read_text(encoding="utf-8"))
+
+
 def build_markdown(page: int, blocks: list[dict], stats: dict, meta: dict) -> str:
-    """只输出 PDF 页面的正文内容；引擎/耗时/生成时间等元信息写入 blocks.jsonl 与日志，不进 markdown。"""
-    del page, stats, meta  # 元信息不写入正文
+    """只输出 PDF 页面的正文内容；图表块输出图片引用与位置注释，不做重建。"""
+    del stats
+    dpi = meta.get("dpi") or 0
     lines: list[str] = []
     for block in blocks:
         if block["type"] == "section_heading":
@@ -967,11 +1017,36 @@ def build_markdown(page: int, blocks: list[dict], stats: dict, meta: dict) -> st
             lines.append("$$")
             lines.append("")
         elif block["type"] == "table":
+            image = block.get("image") or ""
+            box = block.get("image_box") or block.get("box") or [0, 0, 0, 0]
+            if image:
+                lines.extend(
+                    [
+                        f"![表格 {block.get('region_id') or ''}]({image})",
+                        "<!-- chart page=%d dpi=%d kind=table box=%s refined=%s -->"
+                        % (page, dpi, ",".join(str(round(float(v))) for v in box), block.get("image_refined") or ""),
+                        "",
+                    ]
+                )
+                continue
             markdown = (block.get("markdown") or "").strip()
             if markdown:
                 lines.extend([markdown, ""])
             elif block.get("needs_review"):
                 lines.extend([f"> 表格识别失败：{block.get('notes') or '未知原因'}", ""])
+        elif block["type"] == "figure_image":
+            image = block.get("image") or ""
+            if not image:
+                continue
+            box = block.get("image_box") or block.get("box") or [0, 0, 0, 0]
+            lines.extend(
+                [
+                    f"![图 {block.get('region_id') or ''}]({image})",
+                    "<!-- chart page=%d dpi=%d kind=figure box=%s refined=%s -->"
+                    % (page, dpi, ",".join(str(round(float(v))) for v in box), block.get("image_refined") or ""),
+                    "",
+                ]
+            )
         # inline_formula 不在 M1 正文里输出
     return "\n".join(lines).rstrip() + "\n"
 
@@ -1088,7 +1163,53 @@ def main() -> int:
 
     table_results = ocr_tables(page_png, layout, work_dir, force=args.force)
 
+    # L4：图表区域检测（只切图、不识别、不重建）
+    charts = detect_chart_regions(
+        page_png, layout, work_dir, out_dir, args.dpi, args.page, force=args.force
+    )
+    chart_by_id = {str(item.get("id")): item for item in charts.get("items") or []}
+
     _, blocks, stats = assemble(layout, text_result, formulas, number_texts, table_results)
+
+    table_with_image = 0
+    for block in blocks:
+        if block.get("type") != "table":
+            continue
+        chart = chart_by_id.get(str(block.get("region_id")))
+        if not chart:
+            continue
+        block["image"] = chart.get("crop") or ""
+        block["image_box"] = chart.get("box")
+        block["image_refined"] = chart.get("refined") or ""
+        table_with_image += 1
+
+    figure_blocks = []
+    for chart in charts.get("items") or []:
+        if chart.get("kind") != "figure":
+            continue
+        figure_blocks.append(
+            {
+                "region_id": chart.get("id"),
+                "label": "figure",
+                "type": "figure_image",
+                "box": chart.get("box"),
+                "image": chart.get("crop") or "",
+                "image_box": chart.get("box"),
+                "image_refined": chart.get("refined") or "",
+                "source_box": chart.get("source_box"),
+            }
+        )
+    if figure_blocks:
+        blocks.extend(figure_blocks)
+        blocks.sort(
+            key=lambda block: (
+                round(_center(_box_of(block))[1] / 10.0),
+                _center(_box_of(block))[0],
+            )
+        )
+    stats["chart_regions"] = sum(int(v or 0) for v in (charts.get("counts") or {}).values())
+    stats["table_images"] = table_with_image
+    stats["figure_images"] = len(figure_blocks)
     stats["inline_formulas_retried"] = inline_retried
     stats["inline_formulas_recovered"] = inline_recovered
     meta = {

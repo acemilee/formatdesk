@@ -21,6 +21,15 @@
 - **许可**：整包 AGPL-3.0-or-later（EbookLib + PyMuPDF）；`packaging/THIRD_PARTY_NOTICES.md` 仍漏列 PyMuPDF/RapidOCR/onnxruntime/OpenCV/numpy 等，对外分发前补齐。MFD 模型卡 MIT，但权重派生自 AGPL-3.0 上游，需复核。
 - **冻结基线（历史）**：`docs/基线-第15-25页-2026-12-04.md` 记录的是“R4 正文 OCR + 可选公式层 + R4T”旧架构的五维指标（11 页 31.1 s 仅 OCR；31/39/40.9 s 等）。其中公式层/R4T 已删除，该目录 `build/qa/baseline-current/` 保留作历史对照，**不得覆盖**；速读正文部分仍可作回归参考。
 
+## L4 图表精确切割（2026-12-07，本地补丁，未入上游发布）
+
+- **范围**：只做图表“区域框 + 裁图 + 位置信息 + 图片引用”，不做单元格/内容识别、不重建表格、不新增版面模型；用现有 table_ocr 线框检测精修表格边界。
+- **改动**：`packaging/ocr_chain/scripts/pdf_page_m1.py` 增图表分支；新增 `packaging/ocr_chain/scripts/detect_chart_regions.py`（纯 cv2/numpy，运行于支持目录 `envs/rapidocr`）；支持目录 `C:\Users\xywu\AppData\Local\FormatDesk\ocr-support\scripts` 已同步同哈希。
+- **输出**：`figures/p<page>-table-N.png|figure-N.png`、`<stem>.charts.json`、`.blocks.jsonl` 中表格块增 `image/image_box/image_refined`、图新增 `figure_image` 块；MD 输出 `![表格 …]`/`![图 …]` + `<!-- chart page= dpi= kind= box= refined= -->`，原 GFM 表格保留在 blocks.jsonl 作回退。
+- **验收**：第 24 页 2 表（`p0024-table-1/2.png`，grid 9×3/9×4 线，caption b14/b16），源码 84 s / 冻结 exe 73.9 s、`chart_refs=4`；第 15 页 1 图（`p0015-figure-1.png`，ink，caption b10）27.8 s；第 19 页回归无图表、MD 不变。
+- **边界**：仅认版面 `table/figure/image` 标签；无线框表退墨迹 bbox 再退版面框；caption 只按就近关联；`figures/` 为相对 MD 的引用；未重打 NSIS、未 push。
+- **手工冻结验证坑**：`--worker` 请求的 tools 必须给 `ocr_model_dir`（速读）与 `ocr_workspace`（精修），否则分别报“未找到模型/未设置工作区”。
+
 ## 复验入口（本机）
 
 ```powershell
