@@ -17,6 +17,14 @@
       "approved_by": "用户指令：第152/153页作为验收样例，通过后同步本机 exe（m03509）",
       "date": "2026-12-07",
       "commit": "working-tree"
+    },
+    {
+      "kind": "modified",
+      "path": "src/formatdesk/refine.py",
+      "reason": "精修产物把每页 work/<page>/images 下的图块（新增的图 7.22 等 figure 裁图、公式裁图）复制到产物目录 images/，使 ![图题](images/...) 链接有效；只复制 .png，不改变 Markdown 结构与页码/行内公式逻辑。",
+      "approved_by": "用户指令：第152/153页作为验收样例，图7.22可插入原书裁图（m03425/m03509）",
+      "date": "2026-12-07",
+      "commit": "working-tree"
     }
   ]
 }

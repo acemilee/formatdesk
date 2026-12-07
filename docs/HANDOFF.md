@@ -22,7 +22,7 @@
 
 - **第 19 页精修实测**（对照 `F:\formatdesk\output\p019_ppformulanet-plus-m.md`，人工复核 100%）：冻结 `--worker` 68.5 s、1,816 B；`ε_r` → `(\varepsilon_{r})`；`$P_{\mathbf{r}}$`/`$P_{\mathbf{i}}$` 回填；7 个行间公式与 `\tag{1.5}–(1.11)` 保留。速读同页 3.11 s/62 B。
 - **第 17 页表格实测（2026-12-07）**：表 1.1 的 `$Z_{0}(\Omega)=…\varepsilon_{\mathrm{r}}…$`、`$\mathbf{Z}_{0}$`、`$k_{s}$`、`$F_{\mathsf{b d}}$`、`$d_{\mathrm{f}}$`、`$V_{\mathsf{p}}$` 已回填入格（`F:\formatdesk\output\p017-fix-test\page-0017.md`）。剩余为纯 OCR 错误：表头「备注」→「备洋」、α/Ω→`a`、Z0 单位 `a`、F 行备注多出 `7`。行间公式 (1.3) 的 `100fit`/`d_t`：D2 融合在页 17 可同时修正结构与 token，但第 19 页 VSWR→VSNR、第 24 页表头回归，属模型 token 级不稳定；D2 融合因回归与耗时否决、代码已移除，按 **D4 人工兜底**。
-- **第 152 页实测（2026-12-07，验收样例）**：`F:\formatdesk\output\p152-accept`，23.4 s；`\text{总的不确定度} =\pm(2.7\%+1.75\%+1.5\%+1.2\%)=\pm7.15\%` 与 `\mathrm{RSS}=\pm\sqrt{\left(2.7\%\right)^{2}+\left(3.0\%\right)^{2}+\left(1.5\%\right)^{2}+\left(1.2\%\right)^{2}}=\pm4.47\%` 两条无编号公式恢复；`![图7.22驻波比的测量精度取决于功率计的方向性](images/page-0152-fig-01.png)`（98,013 B）输出，图题不再单独成段。
+- **第 152 页实测（2026-12-07，验收样例）**：`F:\formatdesk\output\p152-accept`，23.4 s；`\text{总的不确定度} =\pm(2.7\%+1.75\%+1.5\%+1.2\%)=\pm7.15\%` 与 `\mathrm{RSS}=\pm\sqrt{\left(2.7\%\right)^{2}+\left(3.0\%\right)^{2}+\left(1.5\%\right)^{2}+\left(1.2\%\right)^{2}}=\pm4.47\%` 两条无编号公式恢复；`![图7.22驻波比的测量精度取决于功率计的方向性](images/page-0152-fig-01.png)`（98,013 B）输出，图题不再单独成段。**冻结 exe 复验（2026-12-07）**：`build/qa/frozen-p152-fix2`，55.7 s，MD 1,713 B，`result/images/page-0152-fig-01.png` 98,068 B（`refine.py` 已把每页 `work/<page>/images` 的图块复制到产物目录）。
 - **第 153 页实测（2026-12-07，验收样例）**：`F:\formatdesk\output\p153-fix3b`，56.1 s（缓存热）；表 7.2 由 5 行乱码恢复为 11 行 × 3 列，表头「指标」跨两列合并，数据块内多行子项逐行对应；残留为纯 OCR 级错误（`25DB`/`400B` 单位空格、`L_t≈` 下标丢失、个别形近字）。
 - **回归（2026-12-07）**：第 17 页 `p017-regress2` 84.9 s，表 1.1 11 行与 6 个表内公式回填保留；第 24 页 `p024-regress2` 88.5 s，两张表与 `$F_t$/$F_a$` 表头回填不受影响；第 19 页 `p019-regress` 55.5 s，7 个行间公式与行内 `$P_{\mathbf{r}}$/$P_{\mathbf{i}}$` 不变。
 - **边界**：版面与 MFD 都未检出的行内符号仍丢失（括号内单字符、纯符号）；MFD 对行间是块级合并，只取 embedding；公式识别仍有错下标（如 `P_r→P_t`）；表格支持小角度倾斜校正与表内公式回填，但仍仅 T1 有线框规则表；单元格正文与 α/Ω 等纯符号 OCR 仍不稳；页眉页脚只标记不剔除、跨页段落不合并；图中公式/表格内公式不处理；整书精修 30–60 分钟量级；R5 冻结版未验；v0.1.4 安装包已重打。
@@ -55,6 +55,8 @@ pwsh -File dependencies\bootstrap-ocr-support.ps1 -SupportDir F:\formatdesk\ocr-
 - 更早版本与踩坑：`docs/验收记录.md`、`docs/lessons.md`；公式逐式验收：`docs/v0.1.2-公式逐式验收.md`；OCR 模式定义：`docs/OCR模式-定义与取舍.md`。
 
 ## 本机记录（2026-12-07，本地未推送）
+
+- **本机分发版（2026-12-07 重建）**：`F:\formatdesk\FormatDesk.exe` 13,224,031 B，SHA-256 `5AB3A4E7069449730ABEBF583C71D9484927B33A99AC575D2327B8E731AAF92D`；`_internal` 460 文件、504,964,541 B。旧版备份 `FormatDesk.exe.prev-v014` / `_internal.prev-v014`。本轮改动在 `src/formatdesk/refine.py`（图块复制）与运行副本 `ocr-support` 的 `pdf_page_m1.py`/`table_ocr.py`，故需重建 exe 才能让 GUI 生效；冻结 `--worker` 第 152 页冒烟 55.7 s 通过（见上）。
 
 - **事故与回退**：会话中曾新增上游 v0.1.4 不存在的“图表精确切割”本地补丁（`a6d110b`：`detect_chart_regions.py`、`pdf_page_m1.py` 图表分支、表格改为 `figures/` 裁图引用），用户指出后已 `git revert a6d110b` → `567c4d7`，恢复官方行为：表格由 `table_ocr` 线框+单元格 OCR 重建为 GFM Markdown，不输出裁图。
 - **同时回退**：`git revert 9ea6c20` → `2b0b5ef`（移除 `refine.py` 的图片复制与 `test_refine_refs.py`）；支持目录 `C:\Users\xywu\AppData\Local\FormatDesk\ocr-support` 的 `scripts/pdf_page_m1.py` 已恢复官方版本（45,905 B，SHA-256 `E4A50581…`，与官方 zip 差异仅 CRLF）。

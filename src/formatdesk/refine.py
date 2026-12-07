@@ -161,5 +161,13 @@ def convert(source: Path, target: Path, workspace: Path | None, emit,
 
     target.parent.mkdir(parents=True, exist_ok=True)
     target.write_text("\n\n".join(chunks) + "\n", encoding="utf-8")
+    images_dir = target.parent / "images"
+    for page in pages:
+        page_images = work / f"page-{page:04d}" / "images"
+        if not page_images.is_dir():
+            continue
+        images_dir.mkdir(parents=True, exist_ok=True)
+        for image in page_images.glob("*.png"):
+            shutil.copyfile(image, images_dir / image.name)
     emit(f"已处理完 {total} / {total} 页", 100)
     return tuple(warnings)
