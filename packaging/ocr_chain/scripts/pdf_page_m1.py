@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import os
 import re
 import subprocess
@@ -732,6 +733,108 @@ def _sanitize_inline_math(latex: str) -> str:
     return latex
 
 
+def _md_cell(text: str) -> str:
+    return str(text).replace("|", "\\|")
+
+
+def _table_markdown(rows: list[list[str]]) -> str:
+    """与 table_ocr.build_markdown 同格式的 GFM 表格。"""
+    if not rows:
+        return ""
+    width = max(len(row) for row in rows)
+    table = [list(row) + [""] * (width - len(row)) for row in rows]
+    lines = ["| " + " | ".join(_md_cell(cell) for cell in table[0]) + " |"]
+    lines.append("| " + " | ".join("---" for _ in range(width)) + " |")
+    for row in table[1:]:
+        lines.append("| " + " | ".join(_md_cell(cell) for cell in row) + " |")
+    return "\n".join(lines)
+
+
+def _table_point(
+    px: float,
+    py: float,
+    table_box: list[float] | tuple[float, ...],
+    skew_angle: float,
+) -> tuple[float, float]:
+    """页面坐标 -> table_ocr 去倾斜后的表内坐标。
+
+    table_ocr 在倾斜时用 ``cv2.getRotationMatrix2D(表图中心, skew, 1)`` 旋转表图，
+    单元格框是旋转后图像坐标；这里用同一仿射矩阵把页面点映射过去。
+    """
+    x1, y1, x2, y2 = [float(v) for v in table_box]
+    width = max(x2 - x1, 1.0)
+    height = max(y2 - y1, 1.0)
+    center_x, center_y = width / 2.0, height / 2.0
+    angle = math.radians(float(skew_angle or 0.0))
+    cos_v, sin_v = math.cos(angle), math.sin(angle)
+    offset_x = (1.0 - cos_v) * center_x - sin_v * center_y
+    offset_y = sin_v * center_x + (1.0 - cos_v) * center_y
+    dx, dy = px - x1, py - y1
+    return (
+        cos_v * dx + sin_v * dy + offset_x,
+        -sin_v * dx + cos_v * dy + offset_y,
+    )
+
+
+def _backfill_table_formulas(
+    grid: list[list[str]],
+    cells: list[dict],
+    table_box: list[float] | tuple[float, ...],
+    skew_angle: float,
+    formulas_items: list[dict],
+    formulas: dict[str, dict],
+) -> int:
+    """把表格区域内已识别的公式 LaTeX 写回对应单元格，返回回填格数。
+
+    公式框是页面坐标，单元格框是去倾斜后的表内坐标，先换算再按格心兜底匹配。
+    """
+    if not grid or not cells or len(table_box) != 4:
+        return 0
+    tx1, ty1, tx2, ty2 = [float(v) for v in table_box]
+    applied = 0
+    for item in formulas_items:
+        region_id = str(item.get("region_id") or "")
+        latex = str((formulas.get(region_id) or {}).get("latex") or "").strip()
+        box = item.get("box") or []
+        if not latex or len(box) != 4:
+            continue
+        cx = (float(box[0]) + float(box[2])) / 2.0
+        cy = (float(box[1]) + float(box[3])) / 2.0
+        if not (tx1 <= cx <= tx2 and ty1 <= cy <= ty2):
+            continue
+        qx, qy = _table_point(cx, cy, table_box, skew_angle)
+        target = None
+        for cell in cells:
+            cbox = cell.get("box") or []
+            if len(cbox) != 4:
+                continue
+            x1, y1, x2, y2 = [float(v) for v in cbox]
+            if x1 <= qx <= x2 and y1 <= qy <= y2:
+                target = cell
+                break
+        if target is None:
+            # 去倾斜后的 1-2px 误差可能落在格线外，取最近格心兜底（超过半行高放弃）
+            best = None
+            best_distance = 1e9
+            for cell in cells:
+                cbox = cell.get("box") or []
+                if len(cbox) != 4:
+                    continue
+                x1, y1, x2, y2 = [float(v) for v in cbox]
+                distance = abs((x1 + x2) / 2.0 - qx) + abs((y1 + y2) / 2.0 - qy)
+                if distance < best_distance:
+                    best, best_distance = cell, distance
+            if best is None or best_distance > 60.0:
+                continue
+            target = best
+        row = int(target.get("row") or 0)
+        col = int(target.get("col") or 0)
+        if 0 <= row < len(grid) and 0 <= col < len(grid[row]):
+            grid[row][col] = f"${latex}$"
+            applied += 1
+    return applied
+
+
 def assemble(
     layout: dict,
     text_result: dict,
@@ -924,6 +1027,17 @@ def assemble(
         stats["tables"] += 1
         if not ok:
             stats["table_failed"] += 1
+        grid = [list(row) for row in (result.get("grid") or [])]
+        math_cells = _backfill_table_formulas(
+            grid,
+            result.get("cells") or [],
+            item.get("box") or [],
+            result.get("skew_angle") or 0.0,
+            formulas_items,
+            formulas,
+        )
+        if math_cells:
+            stats["table_math_cells"] = stats.get("table_math_cells", 0) + math_cells
         blocks.append(
             {
                 "region_id": region_id,
@@ -933,9 +1047,9 @@ def assemble(
                 "engine": "table-ocr (PP-OCRv6_medium_rec)",
                 "rows": result.get("rows") or 0,
                 "cols": result.get("cols") or 0,
-                "grid": result.get("grid") or [],
+                "grid": grid,
                 "cells": result.get("cells") or [],
-                "markdown": result.get("markdown") or "",
+                "markdown": _table_markdown(grid) if math_cells else (result.get("markdown") or ""),
                 "html": result.get("html") or "",
                 "skew_angle": result.get("skew_angle") or 0.0,
                 "ok": ok,
@@ -1061,10 +1175,32 @@ def main() -> int:
         number_texts[number["region_id"]] = _normalize_number(raw)
 
     # 行间公式候选：稍后在 assemble 里按「是否有编号」判定，这里把所有公式裁剪都送去识别
-    formula_crops = [
-        {"id": item["region_id"], "image": item["crop"]}
+    formula_items = [
+        item for item in items if item.get("label") == "formula" and item.get("crop")
+    ]
+    # 表格内公式：整格识别对超分敏感（实测 espcn_x3 把 ε_r 读成 ε_f），表内公式
+    # 一律不用超分；页级公式仍按 --sr 配置。
+    table_boxes = [
+        tuple(float(v) for v in _box_of(item))
         for item in items
-        if item.get("label") == "formula" and item.get("crop")
+        if item.get("label") == "table" and len(_box_of(item)) == 4
+    ]
+
+    def _inside_table(formula: dict) -> bool:
+        box = _box_of(formula)
+        if len(box) != 4 or not table_boxes:
+            return False
+        cx = (box[0] + box[2]) / 2.0
+        cy = (box[1] + box[3]) / 2.0
+        return any(t[0] <= cx <= t[2] and t[1] <= cy <= t[3] for t in table_boxes)
+
+    page_formula_items = [item for item in formula_items if not _inside_table(item)]
+    table_formula_items = [item for item in formula_items if _inside_table(item)]
+    formula_crops = [
+        {"id": item["region_id"], "image": item["crop"]} for item in page_formula_items
+    ]
+    table_formula_crops = [
+        {"id": item["region_id"], "image": item["crop"]} for item in table_formula_items
     ]
     formula_cache = work_dir / f"{page_png.stem}.formulas.{args.formula_engine}.{args.sr}.json"
     cached_formulas = (
@@ -1077,7 +1213,18 @@ def main() -> int:
         print(f"[m1] 复用公式识别结果 {formula_cache}", flush=True)
         formulas = cached_formulas
     else:
-        formulas = ocr_formulas(formula_crops, work_dir, engine=args.formula_engine, sr=args.sr)
+        formulas = (
+            ocr_formulas(formula_crops, work_dir, engine=args.formula_engine, sr=args.sr)
+            if formula_crops
+            else {}
+        )
+        if table_formula_crops:
+            table_formula_dir = work_dir / "formula-table"
+            table_formula_dir.mkdir(parents=True, exist_ok=True)
+            table_formulas = ocr_formulas(
+                table_formula_crops, table_formula_dir, engine=args.formula_engine, sr="none"
+            )
+            formulas.update(table_formulas)
         formula_cache.write_text(json.dumps(formulas, ensure_ascii=False, indent=2), encoding="utf-8")
 
     formulas, inline_retried, inline_recovered = _retry_inline_formulas(
@@ -1091,6 +1238,7 @@ def main() -> int:
     _, blocks, stats = assemble(layout, text_result, formulas, number_texts, table_results)
     stats["inline_formulas_retried"] = inline_retried
     stats["inline_formulas_recovered"] = inline_recovered
+    stats["table_formula_crops"] = len(table_formula_crops)
     meta = {
         "generated_at": time.strftime("%Y-%m-%d %H:%M:%S"),
         "page": args.page,

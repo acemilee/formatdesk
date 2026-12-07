@@ -1,6 +1,6 @@
 # HANDOFF
 
-## 当前状态（2026-12-06 · v0.1.4 表格倾斜校正基线）
+## 当前状态（2026-12-07 · v0.1.4 开发基线 + 第 17 页表内公式回填；D2/B/C 实验已移除）
 
 > **本机接管（2026-12-05）**：handover-827cca1 的源码已同步并通过本机验证；旧公式图片链路已删除。OCR 支持已部署到 `%LOCALAPPDATA%\FormatDesk\ocr-support`，`find_ocr_workspace()` 自动发现，不再依赖 `F:\formatdesk`。v0.1.4 分发 EXE：`build/package/v0.1.4-01/dist/FormatDesk/FormatDesk.exe`（13,929,408 B，SHA-256 `5C33B563...5BC8`）；安装包 `build/installer/FormatDesk-0.1.4-setup.exe`（130,511,552 B，SHA-256 `EA5F3617...DA55`）。下文 `F:\formatdesk` 路径是 handover 来源机器的历史记录。
 
@@ -13,11 +13,15 @@
 - **OCR 支持目录**（不随安装包，本机 `%LOCALAPPDATA%\FormatDesk\ocr-support`，约 2.3 GB）：`scripts/`、`src/ocr_hub/`、`envs/{tools,paddle,rapidocr}`、`models/{paddlex,pix2text-mfd-1.5,sr}`。版本受控部分在 `packaging/ocr_chain/`，重建见 `dependencies/bootstrap-ocr-support.ps1`。**新机器接管先读 [NEW-MACHINE.md](NEW-MACHINE.md)**。
 - **已删除（2026-12-04）**：含图版、应用内公式替换（R4T）、公式裁图、Paddle 单进程后端及「打开含图版/识别公式/公式裁图」控件；`src/formatdesk/formulas.py`、`formula_engine.py` 及相关测试已移除。
 - **输出策略**：扫描页只输出识别文本，不输出整页位图；文字页正文插图仍导出；精修行内公式在检出且识别通过时回填，未检出者保持原文。
+- **表内公式回填（2026-12-07 起）**：`pdf_page_m1.py` 的 `assemble` 会把 layout 中落在表格框内的公式（如第 17 页表 1.1 的 Z0/k_s/F_bd/d_f/V_p 及备注列公式）按单元格仿射映射回填为 `$latex$`；表格倾斜时用正向矩阵 `dst=M·src` 换算（`_table_point`），匹配允许最近格心兜底。**表内公式裁图不使用超分**（`ε_r` 等符号在 sr=none 下正确），页级公式仍按 `--sr`。工作区运行副本 `%LOCALAPPDATA%\FormatDesk\ocr-support\scripts\pdf_page_m1.py` 已同步（原文件备份 `.official.bak`）。
+
+- **D2/B/C 实验（2026-12-07 结束，代码已移除）**：为修 (1.3) 的 token 错与表头/符号问题，曾验证三条实验分支：D2 双通道融合在页 17 可同时修正结构与 token（`100ft`/`d_f`，结构不变）；表头放大让「备注」→「注」、Ω 归一为 `$\Omega$`。**但回归失败**：第 19 页 `\mathbf{VSWR}`→`\mathbf{VSNR}`（融合误替换）、第 24 页 `温度/℃`→`温度/C` 且 `$F_{t}$`/`$F_{a}$` 下标丢失、第 17 页表内「举例 1」→「11」、「固态屏蔽」→「同态屏蔽」。额外墙钟：页 19 `85.7→168.3 s`（+82.6 s）、页 24 `144.0→176.9 s`（+32.9 s），用户判定不可接受。**相关开关与代码已全部删除**，仓库恢复「v0.1.4 + 表内公式回填」；证据不保留在代码中，保留为 `F:\formatdesk\output\{p017,p019,p024}-{default,exp}\` 下的 MD 与 `.log`（含上述数字），HANDOFF 本节即为结论与取舍记录。公式 token 错按 **D4 人工兜底**。
 
 ## 验收与已知边界
 
 - **第 19 页精修实测**（对照 `F:\formatdesk\output\p019_ppformulanet-plus-m.md`，人工复核 100%）：冻结 `--worker` 68.5 s、1,816 B；`ε_r` → `(\varepsilon_{r})`；`$P_{\mathbf{r}}$`/`$P_{\mathbf{i}}$` 回填；7 个行间公式与 `\tag{1.5}–(1.11)` 保留。速读同页 3.11 s/62 B。
-- **边界**：版面与 MFD 都未检出的行内符号仍丢失（括号内单字符、纯符号）；MFD 对行间是块级合并，只取 embedding；公式识别仍有错下标（如 `P_r→P_t`）；表格支持小角度倾斜校正，但仍仅 T1 有线框规则表，表头下标可回填，单元格正文/公式质量有限；页眉页脚只标记不剔除、跨页段落不合并；图中公式/表格内公式不处理；整书精修 30–60 分钟量级；R5 冻结版未验；v0.1.4 安装包已重打。
+- **第 17 页表格实测（2026-12-07）**：表 1.1 的 `$Z_{0}(\Omega)=…\varepsilon_{\mathrm{r}}…$`、`$\mathbf{Z}_{0}$`、`$k_{s}$`、`$F_{\mathsf{b d}}$`、`$d_{\mathrm{f}}$`、`$V_{\mathsf{p}}$` 已回填入格（`F:\formatdesk\output\p017-fix-test\page-0017.md`）。剩余为纯 OCR 错误：表头「备注」→「备洋」、α/Ω→`a`、Z0 单位 `a`、F 行备注多出 `7`。行间公式 (1.3) 的 `100fit`/`d_t`：D2 融合在页 17 可同时修正结构与 token，但第 19 页 VSWR→VSNR、第 24 页表头回归，属模型 token 级不稳定；D2 融合因回归与耗时否决、代码已移除，按 **D4 人工兜底**。
+- **边界**：版面与 MFD 都未检出的行内符号仍丢失（括号内单字符、纯符号）；MFD 对行间是块级合并，只取 embedding；公式识别仍有错下标（如 `P_r→P_t`）；表格支持小角度倾斜校正与表内公式回填，但仍仅 T1 有线框规则表；单元格正文与 α/Ω 等纯符号 OCR 仍不稳；页眉页脚只标记不剔除、跨页段落不合并；图中公式/表格内公式不处理；整书精修 30–60 分钟量级；R5 冻结版未验；v0.1.4 安装包已重打。
 - **许可**：整包 AGPL-3.0-or-later（EbookLib + PyMuPDF）；`packaging/THIRD_PARTY_NOTICES.md` 仍漏列 PyMuPDF/RapidOCR/onnxruntime/OpenCV/numpy 等，对外分发前补齐。MFD 模型卡 MIT，但权重派生自 AGPL-3.0 上游，需复核。
 - **冻结基线（历史）**：`docs/基线-第15-25页-2026-12-04.md` 记录的是“R4 正文 OCR + 可选公式层 + R4T”旧架构的五维指标（11 页 31.1 s 仅 OCR；31/39/40.9 s 等）。其中公式层/R4T 已删除，该目录 `build/qa/baseline-current/` 保留作历史对照，**不得覆盖**；速读正文部分仍可作回归参考。
 
@@ -59,4 +63,6 @@ pwsh -File dependencies\bootstrap-ocr-support.ps1 -SupportDir F:\formatdesk\ocr-
 - **规则与提案模板**：`docs/UPSTREAM-POLICY.md`。
 - **测试**：`tests/test_upstream_alignment.py`（基线一致、覆盖核心文件、白名单可追溯、官方脚本不含裁图标记）。
 - **升级上游**：`python -B packaging/check_upstream_alignment.py --write-baseline --upstream-dir <解包目录> --version vX.Y.Z --source-zip <zip SHA-256>`，并在 HANDOFF 记录。
+
+
 

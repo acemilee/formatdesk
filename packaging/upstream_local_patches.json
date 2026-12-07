@@ -1,5 +1,14 @@
 {
   "schema": 1,
   "note": "本地改动白名单。升级或新增任何本地补丁时必须逐条登记；字段缺失会被 --strict 判为失败。kind 取值：added / modified / missing。",
-  "patches": []
+  "patches": [
+    {
+      "kind": "modified",
+      "path": "packaging/ocr_chain/scripts/pdf_page_m1.py",
+      "reason": "第 17 页表内公式回填：assemble 把落在表格框内的公式按单元格仿射映射回填 $latex$（含去倾斜换算与最近格心兜底，表内公式裁图不用超分）；不改变表格文本与整体输出策略。",
+      "approved_by": "用户指令：在 v0.1.4 基线上继续修复第17页问题（m03023）",
+      "date": "2026-12-07",
+      "commit": "working-tree"
+    }
+  ]
 }
