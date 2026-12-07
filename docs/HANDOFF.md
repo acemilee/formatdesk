@@ -29,6 +29,7 @@
 - **验收**：第 24 页 2 表（`p0024-table-1/2.png`，grid 9×3/9×4 线，caption b14/b16），源码 84 s / 冻结 exe 73.9 s、`chart_refs=4`；第 15 页 1 图（`p0015-figure-1.png`，ink，caption b10）27.8 s；第 19 页回归无图表、MD 不变。
 - **边界**：仅认版面 `table/figure/image` 标签；无线框表退墨迹 bbox 再退版面框；caption 只按就近关联；`figures/` 为相对 MD 的引用；未重打 NSIS、未 push。
 - **手工冻结验证坑**：`--worker` 请求的 tools 必须给 `ocr_model_dir`（速读）与 `ocr_workspace`（精修），否则分别报“未找到模型/未设置工作区”。
+- **产物图片引用修复（2026-12-07）**：`src/formatdesk/refine.py` 在拼接多页后把页面 MD 引用的本地图片（`figures/`、`images/` 等）按原相对路径复制到产物目录；新增 `tests/test_refine_refs.py`（2 例：保留子目录、拒绝越界）。此前只写 MD 不复制图片，GUI 发布校验报“产物中的图片引用无效：figures/p0024-table-1.png”。本机 exe 已重建为 **13,224,883 B SHA-256 `10A24369F021EA0135E478D8CD7F5AA8075E35DC45B7511500FEAB7999439A5A`**（`.prev`=13,223,784/`F4FA724C…`）；冻结精修第 24 页 82 s、result 含 2 张 `figures/*.png`，`publish_result` 校验通过。
 
 ## 复验入口（本机）
 
