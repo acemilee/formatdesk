@@ -140,6 +140,32 @@ def detect_grid(binary, min_ratio: float = 0.5, band: int = 1) -> tuple[list[int
     return xs, ys
 
 
+def detect_grid_bad_verticals(binary) -> list[int]:
+    """返回相邻格线之间“缺少竖直格线”的标记（1 缺失，0 存在）。
+
+    用于识别合并表头：带内若不存在竖直格线，则右侧格应并入左格；
+    但若左格已被表头数学回填补成 `$...$`，合并会分拆公式，需要跳过。
+    """
+    import cv2
+
+    height = binary.shape[0]
+    vertical_kernel = cv2.getStructuringElement(cv2.MORPH_RECT, (1, max(20, height // 12)))
+    vertical = cv2.morphologyEx(binary, cv2.MORPH_OPEN, vertical_kernel, iterations=1)
+    xs = _line_positions(vertical, axis=0, min_ratio=0.5, band=1)
+    flags: list[int] = []
+    for index in range(len(xs) - 1):
+        left, right = min(xs[index], xs[index + 1]), max(xs[index], xs[index + 1])
+        if right - left < 24:
+            continue
+        band = vertical[:, left + 2 : right - 2]
+        try:
+            ratio = float((band > 0).sum(axis=0).max()) / float(binary.shape[0] or 1)
+        except ValueError:
+            ratio = 0.0
+        flags.append(0 if ratio > 0.30 else 1)
+    return flags
+
+
 def cell_rects(xs: list[int], ys: list[int], width: int, height: int) -> list[dict]:
     """由格线坐标生成单元格矩形；坐标相对表格裁剪图。"""
     rects: list[dict] = []
@@ -349,11 +375,33 @@ def _escape_md(text: str) -> str:
     return text.replace("|", "\\|")
 
 
+_TABLE_HEADER_MATH_CELL_RE = re.compile(
+    r"^(?P<prefix>.*?)(?P<base>[A-Za-z])[\s·/／、-]*(?P<sub>[A-Za-z]{1,3})(?P<suffix>\s*[（(][^）)]*[）)])?$"
+)
+
+
+def _header_math_cell(cell: str) -> str:
+    """表头数学回填：把“温度系数F_t”等还原为 `$F_{t}$`；已有 `$` 或带单位的保持原样。"""
+    text = str(cell or "").strip()
+    if not text or "$" in text or "/" in text or _MATH_UNIT_RE.search(text):
+        return cell
+    match = _TABLE_HEADER_MATH_CELL_RE.match(text)
+    if not match:
+        return cell
+    prefix = match.group("prefix").strip()
+    sub = match.group("sub")
+    suffix = match.group("suffix") or ""
+    if not prefix or not sub:
+        return cell
+    return f"{prefix}${match.group('base')}_{{{sub}}}{suffix}".strip()
+
+
 def build_markdown(rows: list[list[str]]) -> str:
     if not rows:
         return ""
     width = max(len(row) for row in rows)
     table = [list(row) + [""] * (width - len(row)) for row in rows]
+    table[0] = [_header_math_cell(cell) for cell in table[0]]
     lines = ["| " + " | ".join(_escape_md(cell) for cell in table[0]) + " |"]
     lines.append("| " + " | ".join("---" for _ in range(width)) + " |")
     for row in table[1:]:
@@ -364,6 +412,8 @@ def build_markdown(rows: list[list[str]]) -> str:
 def build_html(rows: list[list[str]]) -> str:
     if not rows:
         return ""
+    rows = [list(row) for row in rows]
+    rows[0] = [_header_math_cell(cell) for cell in rows[0]]
     parts = ["<table>"]
     for index, row in enumerate(rows):
         tag = "th" if index == 0 else "td"
@@ -553,6 +603,22 @@ def _band_has_vertical_line(
     return best >= ratio
 
 
+def _complete_edges(positions: list[int], extent: int, margin_ratio: float = 0.05) -> tuple[list[int], bool]:
+    """补齐漏检的表格外边界线：首/尾线离裁剪边缘过远时补 0 与 extent-1。"""
+    if not positions or extent <= 0:
+        return positions, False
+    margin = max(2.0, extent * margin_ratio)
+    padded = [int(value) for value in positions]
+    changed = False
+    if padded[0] > margin:
+        padded.insert(0, 0)
+        changed = True
+    if padded[-1] < extent - margin:
+        padded.append(extent - 1)
+        changed = True
+    return sorted(set(padded)), changed
+
+
 def recognize_table(page_image, gray, block: dict, math_backfill: bool = False) -> dict:
     import cv2
 
@@ -573,6 +639,16 @@ def recognize_table(page_image, gray, block: dict, math_backfill: bool = False) 
     if len(xs) < 2 or len(ys) < 2:
         # 极少数残差倾斜：放宽单行阈值并容忍 3 行跨线。
         xs, ys = detect_grid(binary, min_ratio=0.35, band=3)
+    # 表格外边界常因残余倾斜/透视漏检（右侧整列丢失）：跨度不足时用多带低阈值再试，
+    # 再补齐首尾边界线，保证右侧列不会落在网格之外。
+    grid_width, grid_height = binary.shape[1], binary.shape[0]
+    if len(xs) >= 2 and (xs[-1] - xs[0]) < grid_width * 0.80:
+        xs_wide, ys_wide = detect_grid(binary, min_ratio=0.30, band=5)
+        if len(xs_wide) > len(xs):
+            xs, ys = xs_wide, ys_wide
+    xs, xs_padded = _complete_edges(xs, grid_width)
+    ys, ys_padded = _complete_edges(ys, grid_height)
+    grid_padded = xs_padded or ys_padded
     rects = cell_rects(xs, ys, binary.shape[1], binary.shape[0])
     if len(xs) < 2 or len(ys) < 2 or not rects:
         raise RuntimeError(f"未检测到表格格线（竖线 {len(xs)} 条，横线 {len(ys)} 条）")
@@ -594,6 +670,8 @@ def recognize_table(page_image, gray, block: dict, math_backfill: bool = False) 
         if texts[index] and texts[index] != "".join(line_texts[index]):
             cell_lines[key] = [texts[index]]
     merged_cells: set[tuple[int, int]] = set()
+    bad_verticals = detect_grid_bad_verticals(binary)
+    merged_header = False
     for row in range(rows):
         for column in range(1, cols):
             if (row, column) not in cell_lines:
@@ -604,8 +682,21 @@ def recognize_table(page_image, gray, block: dict, math_backfill: bool = False) 
                 continue
             left = cell_lines.get((row, column - 1))
             right = cell_lines.pop((row, column), [])
+            # 表头带：竖线其实位于合并区中间且左格已是数学回填，保持原样，
+            # 避免把 `$F_{t}$` 与相邻单元格再拼坏。
+            if (
+                row == 0
+                and column - 1 < len(bad_verticals)
+                and bad_verticals[column - 1] == 1
+                and any("$" in str(part) for part in (left or []) + right)
+            ):
+                merged_header = True
+                cell_lines[(row, column)] = right
+                continue
             cell_lines[(row, column - 1)] = ["".join((left or []) + right)]
             merged_cells.add((row, column))
+            if row == 0:
+                merged_header = True
 
     # 多行单元格展开成多个子行（数据块内多行文字），回填过公式的行保持单行。
     output_grid: list[list[str]] = []
@@ -678,6 +769,8 @@ def recognize_table(page_image, gray, block: dict, math_backfill: bool = False) 
         "markdown": md,
         "html": html,
         "grid_lines": {"x": xs, "y": ys},
+        "grid_padded": grid_padded,
+        "merged_header": merged_header,
         "skew_angle": skew,
         "math_backfill": math_stats,
     }
@@ -714,6 +807,8 @@ def run(args) -> dict:
                 "markdown": result["markdown"],
                 "html": result["html"],
                 "grid_lines": result["grid_lines"],
+                "grid_padded": result.get("grid_padded"),
+                "merged_header": bool(result.get("merged_header")),
                 "skew_angle": result.get("skew_angle", 0.0),
                 "math_backfill": result["math_backfill"],
                 "elapsed_ms": round((time.perf_counter() - item_started) * 1000.0, 1),
