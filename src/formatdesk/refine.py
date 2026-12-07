@@ -11,12 +11,10 @@
 
 from __future__ import annotations
 
-import re
 import shutil
 import subprocess
 import threading
 from pathlib import Path
-from urllib.parse import unquote
 
 from formatdesk.tasks import (
     JobError, PageRange, page_numbers, parse_page_range, resolve_page_ranges,
@@ -27,36 +25,6 @@ DPI = 180
 FORMULA_ENGINE = "ppformulanet-plus-m"
 SUPER_RESOLUTION = "espcn_x3"
 NO_WINDOW = subprocess.CREATE_NO_WINDOW if hasattr(subprocess, "CREATE_NO_WINDOW") else 0
-_IMAGE_REF = re.compile(r"!\[[^\]]*\]\(<?([^)\s>]+)>?\)")
-_REMOTE_PREFIX = ("http:", "https:", "data:", "file:")
-
-
-def _copy_references(texts: list[str], page_dirs: list[Path], target_dir: Path) -> int:
-    """把页面 Markdown 引用的本地图片复制到产物目录，保留 ``images/``、``figures/`` 等相对路径。"""
-    root = target_dir.resolve()
-    copied = 0
-    for text, page_dir in zip(texts, page_dirs):
-        page_dir = page_dir.resolve()
-        for raw in _IMAGE_REF.findall(text):
-            reference = unquote(raw)
-            if not reference or reference.startswith(_REMOTE_PREFIX):
-                continue
-            source_file = (page_dir / reference).resolve()
-            try:
-                source_file.relative_to(page_dir)
-            except ValueError:
-                continue
-            if not source_file.is_file():
-                continue
-            destination = (root / reference).resolve()
-            try:
-                destination.relative_to(root)
-            except ValueError:
-                continue
-            destination.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copy2(source_file, destination)
-            copied += 1
-    return copied
 
 # 外部脚本的阶段行 ->（状态栏显示名，页内完成比例）。同页内进度只增不减。
 _STAGES = (
@@ -180,26 +148,18 @@ def convert(source: Path, target: Path, workspace: Path | None, emit,
 
     log(f"精修：{total} 页，{DPI} dpi，公式引擎 {FORMULA_ENGINE}（{SUPER_RESOLUTION}）")
     chunks: list[str] = []
-    texts: list[str] = []
-    page_dirs: list[Path] = []
     warnings: list[str] = []
     for done, page in enumerate(pages, 1):
         base = (done - 1) * 100 // total
         emit(f"精修第 {page} / {total} 页 · 准备", base)
-        page_dir = work / f"page-{page:04d}"
-        text = _run_page(script, python, workspace, source, page, page_dir,
+        text = _run_page(script, python, workspace, source, page, work / f"page-{page:04d}",
                          pages_dir, emit, log, done, total, timeout)
         if not text:
             warnings.append(f"第 {page} 页没有识别出正文。")
         chunks.append(f"<!-- page {page} refine -->\n\n{text}")
-        texts.append(text)
-        page_dirs.append(page_dir)
         emit(f"精修第 {page} / {total} 页 · 完成", min(99, base + (100 // total)))
 
     target.parent.mkdir(parents=True, exist_ok=True)
     target.write_text("\n\n".join(chunks) + "\n", encoding="utf-8")
-    copied = _copy_references(texts, page_dirs, target.parent)
-    if copied:
-        log(f"已复制产物图片 {copied} 张（figures/images 相对路径保持不变）")
     emit(f"已处理完 {total} / {total} 页", 100)
     return tuple(warnings)
