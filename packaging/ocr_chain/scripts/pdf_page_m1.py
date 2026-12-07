@@ -741,6 +741,21 @@ def _latex_with_cjk_text(latex: str) -> str:
     return _CJK_RUN_RE.sub(lambda match: r"\text{" + match.group(0) + "}", latex)
 
 
+_FIGURE_TITLE_RE = re.compile(
+    r"^\s*(图|表|Fig\.?|Figure)\s*([0-9]+(?:[.\-][0-9]+)*)\s*(.*)$"
+)
+
+
+def _normalize_caption(text: str) -> str:
+    """图题规范化：``图7.22驻波比…`` → ``图 7.22 驻波比…``，与正文排版一致。"""
+    text = " ".join(str(text or "").split())
+    match = _FIGURE_TITLE_RE.match(text)
+    if not match:
+        return text
+    kind, number, rest = match.groups()
+    return f"{kind} {number} {rest.strip()}".strip()
+
+
 def _md_cell(text: str) -> str:
     return str(text).replace("|", "\\|")
 
@@ -1223,9 +1238,12 @@ def build_markdown(page: int, blocks: list[dict], stats: dict, meta: dict) -> st
                 lines.extend([f"> 表格识别失败：{block.get('notes') or '未知原因'}", ""])
         elif block["type"] == "figure":
             image = block.get("image") or ""
-            caption = block.get("caption") or ""
+            caption = _normalize_caption(block.get("caption") or "")
             if image:
                 lines.extend([f"![{caption or '图'}]({image})", ""])
+                if caption:
+                    # 图题不能只放在 alt 里：Markdown 渲染时不显示 alt，会“有图无题”。
+                    lines.extend([caption, ""])
             elif caption:
                 lines.extend([caption, ""])
         # inline_formula 不在 M1 正文里输出

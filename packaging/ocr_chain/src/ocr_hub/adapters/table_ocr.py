@@ -403,6 +403,30 @@ def _prepare_cell(crop, border: int = 8):
     return cv2.cvtColor(binary, cv2.COLOR_GRAY2BGR)
 
 
+# “25DB”“400B”这类纯数字+大写单位的格子：留白过大时会被压扁误识，
+# 用收紧到墨迹的版本复核。
+_SUSPECT_CELL_RE = re.compile(r"^\d+[A-Z]{1,3}$")
+_UNIT_CELL_RE = re.compile(r"^\d+\s+[A-Za-z][A-Za-z0-9/%.]*$")
+
+
+def _tight_cell(crop, border: int = 2):
+    """收紧到墨迹包围盒后再二值化，供单位值单元格复核用。"""
+    import cv2
+
+    gray = cv2.cvtColor(crop, cv2.COLOR_BGR2GRAY)
+    _, binary = cv2.threshold(gray, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
+    ink = np.argwhere(binary < 128)
+    if len(ink):
+        top, left = ink.min(axis=0)
+        bottom, right = ink.max(axis=0)
+        binary = binary[max(0, top - 2) : bottom + 3, max(0, left - 2) : right + 3]
+    if border:
+        binary = cv2.copyMakeBorder(
+            binary, border, border, border, border, cv2.BORDER_CONSTANT, value=255
+        )
+    return cv2.cvtColor(binary, cv2.COLOR_GRAY2BGR)
+
+
 def _cell_line_crops(cell_image):
     """把单元格按文本行切开；只有一行时返回整格。
 
@@ -456,6 +480,7 @@ def _recognize_cells(
     """逐格裁图并按文本行切开，再一次性批量识别；返回每格的行文本列表。"""
     ox, oy = table_box
     cell_line_crops: list[list] = []
+    cell_images: list = []
     flat: list = []
     for rect in rects:
         x1 = max(0, ox + rect["x1"] + pad)
@@ -464,8 +489,10 @@ def _recognize_cells(
         y2 = min(image.shape[0], oy + rect["y2"] - pad)
         if x2 - x1 < 4 or y2 - y1 < 4:
             cell_line_crops.append([])
+            cell_images.append(None)
             continue
         cell = image[y1:y2, x1:x2].copy()
+        cell_images.append(cell)
         crops = [_prepare_cell(part) for part in _cell_line_crops(cell)]
         cell_line_crops.append(crops)
         flat.extend(crops)
@@ -482,6 +509,22 @@ def _recognize_cells(
     for crops in cell_line_crops:
         per_cell.append(texts[cursor : cursor + len(crops)])
         cursor += len(crops)
+
+    # 单位值复核：整格留白大时被压扁成 “25DB/400B”，收紧到墨迹再认一次。
+    suspects: list[tuple[int, object]] = []
+    for index, lines in enumerate(per_cell):
+        if (
+            len(lines) == 1
+            and _SUSPECT_CELL_RE.fullmatch(lines[0])
+            and cell_images[index] is not None
+        ):
+            suspects.append((index, _tight_cell(cell_images[index])))
+    if suspects:
+        results = recognizer.predict([crop for _, crop in suspects], batch_size=8)
+        for (index, _), result in zip(suspects, results):
+            text = _prediction_text(result)
+            if _UNIT_CELL_RE.fullmatch(text):
+                per_cell[index] = [text]
     return per_cell
 
 
