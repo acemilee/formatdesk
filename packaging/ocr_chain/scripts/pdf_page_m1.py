@@ -90,6 +90,19 @@ INLINE_TEXT_MAX_WIDTH_RATIO = 1.25
 INLINE_OVERLAP_SKIP = 0.2
 INLINE_MIN_SCORE = 0.35
 INLINE_PAD = 4
+# 单符号行内公式的希腊字母兜底：小裁图识别常把 Γ 读成 T.、α 读成 a 等。
+# 未涂白 OCR 行文本仍保留原始字符，可按 x 位置就近回填。
+GREEK_LETTER_LATEX = {
+    "Γ": r"\Gamma", "Δ": r"\Delta", "Θ": r"\Theta", "Λ": r"\Lambda",
+    "Ξ": r"\Xi", "Π": r"\Pi", "Σ": r"\Sigma", "Φ": r"\Phi",
+    "Ψ": r"\Psi", "Ω": r"\Omega", "α": r"\alpha", "β": r"\beta",
+    "γ": r"\gamma", "δ": r"\delta", "ε": r"\varepsilon", "ζ": r"\zeta",
+    "η": r"\eta", "θ": r"\theta", "ι": r"\iota", "κ": r"\kappa",
+    "λ": r"\lambda", "μ": r"\mu", "ν": r"\nu", "ξ": r"\xi",
+    "π": r"\pi", "ρ": r"\rho", "σ": r"\sigma", "τ": r"\tau",
+    "υ": r"\upsilon", "φ": r"\varphi", "χ": r"\chi", "ψ": r"\psi",
+    "ω": r"\omega",
+}
 
 
 def _no_window_kwargs() -> dict:
@@ -673,7 +686,7 @@ _INLINE_LEADING_STRAY_RE = re.compile(r"^(?:i|l|I|1)\s+(?=[A-Za-z]+\s*[_^])")
 _INLINE_LEADING_DOT_RE = re.compile(r"^\.\s*(?=[A-Za-z\\])")
 _INLINE_LEADING_PRIME_RE = re.compile(r"^(?:\^\{(?:\\prime|\\backprime|')\})+")
 _INLINE_LEADING_PUNCT_RE = re.compile(r"^[,，;；:：、]\s*")
-_INLINE_TRAILING_PUNCT_RE = re.compile(r"\s*[,，;；:：、]\s*$")
+_INLINE_TRAILING_PUNCT_RE = re.compile(r"\s*[,，;；:：、.。]\s*$")
 _INLINE_TRAILING_ARTIFACT_RE = re.compile(r"(?:\^\{(?:\\prime|\\backprime|')})+$")
 
 
@@ -1053,6 +1066,53 @@ def _raw_line_text(
         if best is None or score > best[0]:
             best = (score, text)
     return best[1] if best else None
+
+
+def _recover_greek_inline(
+    row_formulas: list[tuple[dict, tuple[float, float, float, float], str]],
+    group_box: tuple[float, float, float, float],
+    raw_line: str | None,
+    stats: dict | None = None,
+) -> list[tuple[dict, tuple[float, float, float, float], str]]:
+    """单符号行内公式按未涂白行文本回填希腊字母。
+
+    公式裁图很小且带邻字残影时，识别模型会把 Γ 读成 "T."、"α" 读成 "a" 等；
+    未涂白 OCR 行文本保留了原字符，可按公式中心的相对 x 在文本里就近找希腊
+    字母。只在"裁图结果是一个拉丁字母、窗口内没有拉丁字母、窗口内有希腊
+    字母"时替换，避免误改普通单字母变量。
+    """
+    if not raw_line:
+        return row_formulas
+    ordered = sorted(row_formulas, key=lambda item: item[1][0])
+    gx1 = group_box[0]
+    gw = max(1.0, group_box[2] - gx1)
+    used: set[int] = set()
+    recovered: list[tuple[dict, tuple[float, float, float, float], str]] = []
+    for item, fbox, latex in ordered:
+        stripped = _strip_inline_artifacts(latex)
+        if len(stripped) == 1 and stripped.isascii() and stripped.isalpha():
+            rel = min(1.0, max(0.0, ((fbox[0] + fbox[2]) / 2.0 - gx1) / gw))
+            index = int(round(rel * max(0, len(raw_line) - 1)))
+            radius = max(3, int(round(len(raw_line) * 0.08)))
+            lo, hi = max(0, index - radius), min(len(raw_line), index + radius + 1)
+            window = raw_line[lo:hi]
+            greek = [(offset, char) for offset, char in enumerate(window) if char in GREEK_LETTER_LATEX]
+            has_latin = any(char.isascii() and char.isalpha() for char in window)
+            if greek and not has_latin:
+                for offset, char in greek:
+                    raw_index = lo + offset
+                    if raw_index in used:
+                        continue
+                    used.add(raw_index)
+                    recovered.append((item, fbox, GREEK_LETTER_LATEX[char]))
+                    if stats is not None:
+                        stats["inline_greek_recovered"] = stats.get("inline_greek_recovered", 0) + 1
+                    break
+                else:
+                    recovered.append((item, fbox, latex))
+                continue
+        recovered.append((item, fbox, latex))
+    return sorted(recovered, key=lambda item: item[1][0])
 
 
 def _split_text_by_formulas(
@@ -1466,6 +1526,19 @@ def assemble(
         if item.get("label") == "figure_title" and len(_box_of(item)) == 4
     ]
     title_texts = {title["region_id"]: _caption_text(title["region_id"]) for title in figure_titles}
+    # 部分书的子图题不是 figure_title 而是普通 text（“（a）实验室应用的小功率
+    # 精密负载”），只按 figure_title 配对会让子图题落回正文、顺序随版面乱序。
+    # 把“以 (a)/(b)… 开头的 text 块”也当作子图题候选。
+    subcaption_label_re = re.compile(r"^[（(]\s*[a-zA-Z]\s*[）)]")
+    subcaption_items: list[dict] = []
+    for item in items:
+        if item.get("label") != "text" or item.get("region_id") in title_texts:
+            continue
+        text = _caption_text(str(item.get("region_id") or "")).strip()
+        if subcaption_label_re.match(text):
+            subcaption_items.append(item)
+            title_texts[str(item.get("region_id") or "")] = text
+    caption_candidates = figure_titles + subcaption_items
 
     def _attaches(ibox: tuple, rbox: tuple) -> bool:
         inter_y = min(ibox[3], rbox[3]) - max(ibox[1], rbox[1])
@@ -1566,6 +1639,7 @@ def assemble(
             caption = title_texts.get(title["region_id"], "")
         # 子图题：每张子图取正下方最近、横向重叠的图题块（非主图题），单独输出。
         image_captions: dict[str, str] = {}
+        caption_boxes: dict[str, tuple[float, float, float, float]] = {}
         ordered_images = sorted(
             region["images"],
             key=lambda item: (_center(_box_of(item))[1], _center(_box_of(item))[0]),
@@ -1573,7 +1647,7 @@ def assemble(
         for image in ordered_images:
             ibox = _box_of(image)
             choices = []
-            for title in figure_titles:
+            for title in caption_candidates:
                 if title["region_id"] in consumed_titles:
                     continue
                 tbox = _box_of(title)
@@ -1591,8 +1665,11 @@ def assemble(
                 _, sub_id, sub_text = min(choices)
                 consumed_titles.add(sub_id)
                 image_captions[str(image.get("region_id") or "")] = sub_text
+                caption_boxes[str(image.get("region_id") or "")] = _box_of(next(
+                    title for title in caption_candidates if title["region_id"] == sub_id
+                ))
         # 区域内/区域下沿的图题块（含 (a)/(b) 子图题与主图题）一并消费，避免重复成段。
-        for candidate in figure_titles:
+        for candidate in caption_candidates:
             if candidate["region_id"] in consumed_titles:
                 continue
             cbox = _box_of(candidate)
@@ -1602,9 +1679,19 @@ def assemble(
             if cbox[0] > rbox[2] + 200 or cbox[2] < rbox[0] - 200:
                 continue
             consumed_titles.add(candidate["region_id"])
+        # 子图排序按子图题位置（阅读顺序），而不是图块自身位置：并排或错位
+        # 摆放时（p69 的 (a) 上、(b)/(c) 下，其中 (c) 更高）图块 y 排序会把
+        # (c) 排到 (b) 前面；子图题的先后才是 (a)(b)(c)。
         images = sorted(
             region["images"],
-            key=lambda item: (_center(_box_of(item))[1], _center(_box_of(item))[0]),
+            key=lambda item: (
+                (_center(caption_boxes[str(item.get("region_id") or "")]))[1]
+                if str(item.get("region_id") or "") in caption_boxes
+                else _center(_box_of(item))[1],
+                (_center(caption_boxes[str(item.get("region_id") or "")]))[0]
+                if str(item.get("region_id") or "") in caption_boxes
+                else _center(_box_of(item))[0],
+            ),
         )
         # 逗号式图题回退可能选中子图题本身：图题与子图题同文时不再重复输出图题。
         caption_norm = _normalize_caption(str(caption or "")).strip()
@@ -1836,6 +1923,8 @@ def assemble(
                 bottom,
             )
             raw_line = _raw_line_text(raw_lines, group_box)
+            row_formulas = _recover_greek_inline(row_formulas, group_box, raw_line, stats)
+            formula_boxes = [fbox for _item, fbox, _latex in row_formulas]
             for row in group:
                 sibling_boxes = [other["box"] for other in group]
                 for x, fragment in _split_text_by_formulas(
@@ -1854,6 +1943,21 @@ def assemble(
         score = round(sum(row["score"] for row in lines) / len(lines), 4) if lines else 0.0
         is_title = block.get("label") == "paragraph_title"
         if is_title:
+            # 标题常因行框边缘被裁掉一个字（“互调的测量”→“调的测量”）。未涂白
+            # OCR 对整行标题识别更完整；标题不含行内公式时以更长的未涂白文本为准。
+            if raw_lines and not block_inlines:
+                raw_title = _raw_line_text(raw_lines, block_box)
+                if raw_title:
+                    raw_title = raw_title.strip()
+                    compact_raw = re.sub(r"\s+", "", raw_title)
+                    compact_text = re.sub(r"\s+", "", text)
+                    # 未涂白 OCR 常把“10.6.1”这样的章节号单独成块，比较时
+                    # 保留涂白文本里的编号前缀，只替换标题文字部分。
+                    prefix = re.match(r"^\d+(?:\.\d+)*\s*", text)
+                    prefix_text = prefix.group(0) if prefix else ""
+                    candidate = f"{prefix_text}{raw_title}"
+                    if len(re.sub(r"\s+", "", candidate)) > len(compact_text):
+                        text = candidate
             # 章标题规范：去重后保留“第N章 标题”之间的一个空格。
             text = re.sub(r"^(第[0-9一二三四五六七八九十百]+章)\s*章?\s*", r"\1 ", text).strip()
             # 数字编号后紧跟中文时补一个空格（如 “9.4天馈系统” → “9.4 天馈系统”）。
