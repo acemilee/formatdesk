@@ -553,6 +553,8 @@ _INLINE_LEADING_ARTIFACT_RE = re.compile(r"^(?:\\(?:cdot|cdots|ldots|bullet|circ
 _INLINE_LEADING_STRAY_RE = re.compile(r"^(?:i|l|I|1)\s+(?=[A-Za-z]+\s*[_^])")
 _INLINE_LEADING_DOT_RE = re.compile(r"^\.\s*(?=[A-Za-z\\])")
 _INLINE_LEADING_PRIME_RE = re.compile(r"^(?:\^\{(?:\\prime|\\backprime|')\})+")
+_INLINE_LEADING_PUNCT_RE = re.compile(r"^[,，;；:：、]\s*")
+_INLINE_TRAILING_PUNCT_RE = re.compile(r"\s*[,，;；:：、]\s*$")
 _INLINE_TRAILING_ARTIFACT_RE = re.compile(r"(?:\^\{(?:\\prime|\\backprime|')})+$")
 
 
@@ -568,6 +570,8 @@ def _strip_inline_artifacts(latex: str) -> str:
         result = _INLINE_LEADING_ARTIFACT_RE.sub("", result).strip()
         result = _INLINE_LEADING_STRAY_RE.sub("", result).strip()
         result = _INLINE_LEADING_DOT_RE.sub("", result).strip()
+        result = _INLINE_LEADING_PUNCT_RE.sub("", result).strip()
+        result = _INLINE_TRAILING_PUNCT_RE.sub("", result).strip()
         result = _INLINE_TRAILING_ARTIFACT_RE.sub("", result).strip()
     return result
 
@@ -579,6 +583,53 @@ def _normalize_inline_latex(latex: str) -> str:
     if match:
         return f"{match.group(1)}_{{{match.group(2)}}}"
     return latex
+
+
+# 行内/行间公式里的大写缩写被模型误识（如 VSWR→VSNR）时，用本页正文做
+# 一致性校正：仅在同一位置只差一个“易混字符”、且正文出现该词≥2 次、
+# 误识词全文未出现时替换，避免凭空造词。
+_ACRONYM_TOKEN_RE = re.compile(r"(?<![A-Za-z\\])([A-Z]{3,6})(?![A-Za-z0-9_])")
+_ACRONYM_CONFUSABLE = {
+    frozenset(pair) for pair in ("NW", "NM", "WN", "MW", "RA", "AR", "OQ", "LI", "IL", "OC", "CO")
+}
+
+
+def _acronym_candidates(token: str, corpus: str) -> list[str]:
+    found: list[str] = []
+    for word in re.findall(r"(?<![A-Za-z])[A-Z]{3,6}(?![A-Za-z])", corpus):
+        if word == token or len(word) != len(token) or word in found:
+            continue
+        diff = [(left, right) for left, right in zip(token, word) if left != right]
+        if len(diff) != 1 or frozenset(diff[0]) not in _ACRONYM_CONFUSABLE:
+            continue
+        if corpus.count(word) >= 2:
+            found.append(word)
+    return found
+
+
+def _correct_latex_acronyms(
+    inline_latex: dict[str, str], display_latex: dict[str, str], text_result: dict
+) -> None:
+    """用本页正文的缩写写法校正公式内部的 OCR 误识（VSNR→VSWR 一类）。"""
+    corpus = "\n".join(
+        str(item.get("text") or "") for item in text_result.get("items") or []
+    )
+    if not corpus:
+        return
+
+    def fix(latex: str) -> str:
+        def replace(match: re.Match) -> str:
+            token = match.group(1)
+            if token in corpus:
+                return token
+            candidates = _acronym_candidates(token, corpus)
+            return candidates[0] if candidates else token
+
+        return _ACRONYM_TOKEN_RE.sub(replace, latex)
+
+    for target in (inline_latex, display_latex):
+        for region_id, latex in list(target.items()):
+            target[region_id] = fix(latex)
 
 
 def _retry_inline_formulas(
@@ -1443,13 +1494,18 @@ def assemble(
         if number_of.get(region_id) is not None:
             continue
         result = formulas.get(region_id) or {}
-        raw = _strip_inline_artifacts(str(result.get("latex") or "").strip())
+        original = str(result.get("latex") or "").strip()
+        raw = _strip_inline_artifacts(original)
         box = _box_of(formula)
         if not raw or len(box) != 4:
             continue
         ok_raw, _raw_reason = _sanity_check_latex(raw)
+        # 裁图带入左侧 CJK 笔画残影时模型常输出“，N”“.x”一类前缀；前缀被
+        # 剥掉后若只剩单字母，说明它是真实行内变量，允许按单字母保留。
+        stripped_single = len(raw) == 1 and raw.isalpha() and raw != original
         latex = _sanitize_inline_math(
-            raw, allow_single=bool(result.get("single_letter_recheck"))
+            raw,
+            allow_single=bool(result.get("single_letter_recheck")) or stripped_single,
         )
         ok_inline, _inline_reason = _sanity_check_latex(latex) if latex else (False, "")
         in_text = _in_text_block(box)
@@ -1464,6 +1520,8 @@ def assemble(
             continue
         if _display_box_ok(formula, box) or _in_reference_block(box):
             display_latex[region_id] = _latex_with_cjk_text(raw)
+
+    _correct_latex_acronyms(inline_latex, display_latex, text_result)
 
     used_inline: set[str] = set()
     blocks: list[dict] = []
