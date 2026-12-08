@@ -1682,17 +1682,28 @@ def assemble(
         # 子图排序按子图题位置（阅读顺序），而不是图块自身位置：并排或错位
         # 摆放时（p69 的 (a) 上、(b)/(c) 下，其中 (c) 更高）图块 y 排序会把
         # (c) 排到 (b) 前面；子图题的先后才是 (a)(b)(c)。
-        images = sorted(
-            region["images"],
-            key=lambda item: (
-                (_center(caption_boxes[str(item.get("region_id") or "")]))[1]
-                if str(item.get("region_id") or "") in caption_boxes
-                else _center(_box_of(item))[1],
-                (_center(caption_boxes[str(item.get("region_id") or "")]))[0]
-                if str(item.get("region_id") or "") in caption_boxes
-                else _center(_box_of(item))[0],
-            ),
-        )
+        if caption_boxes and len(caption_boxes) == len(region["images"]):
+            images = sorted(
+                region["images"],
+                key=lambda item: (
+                    (_center(caption_boxes[str(item.get("region_id") or "")]))[1],
+                    (_center(caption_boxes[str(item.get("region_id") or "")]))[0],
+                ),
+            )
+        else:
+            # 有子图没有子图题时（p33 中间图缺题），图块原顺序就是阅读顺序；
+            # 按“有题图的题 y / 无题图自身中心 y”混排会把无题图排到最前。
+            images = list(ordered_images)
+        # 子图题带 (a)/(b)/(c) 字母序号时以序号为准：错位摆放（p69 的 (b) 在左下、
+        # (c) 在右侧更高处）按图题 y 排序会把 (c) 排到 (b) 前，序号才是阅读顺序。
+        letter_of: dict[str, str] = {}
+        for item in images:
+            sub_text = image_captions.get(str(item.get("region_id") or ""), "")
+            match = re.match(r"^[（(]\s*([a-zA-Z])\s*[）)]", sub_text or "")
+            if match:
+                letter_of[str(item.get("region_id") or "")] = match.group(1).lower()
+        if len(letter_of) == len(images) and len(set(letter_of.values())) == len(images):
+            images = sorted(images, key=lambda item: letter_of[str(item.get("region_id") or "")])
         # 逗号式图题回退可能选中子图题本身：图题与子图题同文时不再重复输出图题。
         caption_norm = _normalize_caption(str(caption or "")).strip()
         if caption_norm and any(
@@ -1956,7 +1967,17 @@ def assemble(
                     prefix = re.match(r"^\d+(?:\.\d+)*\s*", text)
                     prefix_text = prefix.group(0) if prefix else ""
                     candidate = f"{prefix_text}{raw_title}"
-                    if len(re.sub(r"\s+", "", candidate)) > len(compact_text):
+                    compact_candidate = re.sub(r"\s+", "", candidate)
+                    # 涂白页偶尔把标题里的一个字符擦成孤立的拉丁字母（p135
+                    # “7.5 i通过式功率测量技术”）：未涂白标题与之仅差这个残影时，
+                    # 以未涂白文本为准，不必等它更长。
+                    compact_without_stray = re.sub(
+                        r"(?<=[0-9])([iIl1])(?=[\u4e00-\u9fffA-Za-z])", "", compact_text
+                    )
+                    if len(compact_candidate) > len(compact_text) or (
+                        compact_without_stray == compact_candidate
+                        and compact_candidate != compact_text
+                    ):
                         text = candidate
             # 章标题规范：去重后保留“第N章 标题”之间的一个空格。
             text = re.sub(r"^(第[0-9一二三四五六七八九十百]+章)\s*章?\s*", r"\1 ", text).strip()
