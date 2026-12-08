@@ -1448,6 +1448,11 @@ _FIGURE_TITLE_RE = re.compile(
 def _normalize_caption(text: str) -> str:
     """图题规范化：``图7.22驻波比…`` → ``图 7.22 驻波比…``，与正文排版一致。"""
     text = " ".join(str(text or "").split())
+    # 扫描件里图号的分隔符常被读成间隔号（“图 1 ·29”），而图号本身用的是
+    # 连字符/小数点（“图 1-29”/“图 1.29”）；只在图题编号位置把间隔号还原为
+    # 连字符，避免模型把 “-” 读成 “·” 后图号变形。
+    if re.match(r"^(?:图|表|Fig\.?|Figure)\s*\d", text):
+        text = re.sub(r"(?<=\d)\s*[·•]\s*(?=\d)", "-", text)
     match = _FIGURE_TITLE_RE.match(text)
     if not match:
         return text
@@ -2230,6 +2235,9 @@ def assemble(
                             and _is_subsequence(cjk_text, cjk_candidate)
                         ):
                             text = candidate
+            # 标题里的行内公式偶尔把中文括号也识别进公式（p122“效率（(η)）”），
+            # 与标题自带的中文括号重复；去掉公式内的一对 ASCII 括号。
+            text = re.sub(r"（\$\(([^$()]*)\)\$）", r"（$\1$）", text)
             # 章标题规范：去重后保留“第N章 标题”之间的一个空格。
             text = re.sub(r"^(第[0-9一二三四五六七八九十百]+章)\s*章?\s*", r"\1 ", text).strip()
             # 数字编号后紧跟中文时补一个空格（如 “9.4天馈系统” → “9.4 天馈系统”）。
