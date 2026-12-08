@@ -891,7 +891,20 @@ def recognize_table(page_image, gray, block: dict, math_backfill: bool = False) 
                 backfilled[column] = texts[index]
         max_lines = max((len(lines) for lines in columns_lines), default=0)
         row_map.append(len(output_grid))
-        if max_lines > 1 and not backfilled:
+        # 多行单元格默认展开成子行（行跨度数据块，如表 11.5 的
+        # “500MHz~12.75GHz … 频偏”大格）。但表头里多列同时出现的多行往往
+        # 是同一格内的换行（如表 11.6 表头“GSM900接收频段 / (880~915 MHz)”），
+        # 这时展开会造出假数据行；若所有续行都以括号开头，保持一行用 <br> 连接。
+        continuation = [
+            line
+            for lines in columns_lines
+            for line in lines[1:]
+            if line.strip()
+        ]
+        continuation_format = bool(continuation) and all(
+            line.strip().startswith(("(", "（")) for line in continuation
+        )
+        if max_lines > 1 and not backfilled and not continuation_format:
             expanded = True
             for line_index in range(max_lines):
                 output_grid.append(
