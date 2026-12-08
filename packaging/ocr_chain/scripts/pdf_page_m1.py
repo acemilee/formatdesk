@@ -1703,7 +1703,35 @@ def assemble(
         for line in lines:
             for row in sorted(line, key=lambda item: item["box"][0]):
                 out.append(str(row.get("text") or "").strip())
-        return "".join(out)
+        text = "".join(out)
+        # 图题块内若夹行内公式，涂白会把公式挖掉；同一行未涂白 OCR 能读出被挖
+        # 掉的符号（p167 图 8.5 的 S22）。掩膜版是未涂白文本的子序列且只少少量
+        # 字符时采用未涂白文本，避免图题丢符号。
+        if rows and raw_lines:
+            bx0 = min(row["box"][0] for row in rows)
+            by0 = min(row["box"][1] for row in rows)
+            bx1 = max(row["box"][2] for row in rows)
+            by1 = max(row["box"][3] for row in rows)
+            block_h = max(1.0, by1 - by0)
+            block_w = max(1.0, bx1 - bx0)
+            raw_parts: list[tuple[float, str]] = []
+            for raw_box, raw_text in raw_lines:
+                inter_y = min(by1, raw_box[3]) - max(by0, raw_box[1])
+                inter_x = min(bx1, raw_box[2]) - max(bx0, raw_box[0])
+                if inter_y >= 0.6 * block_h and inter_x >= 0.5 * block_w:
+                    raw_parts.append((_center(raw_box)[1], raw_text))
+            if raw_parts:
+                raw_joined = "".join(item for _, item in sorted(raw_parts))
+                compact_masked = "".join(text.split())
+                compact_raw = "".join(raw_joined.split())
+                if (
+                    compact_masked
+                    and len(compact_raw) > len(compact_masked)
+                    and len(compact_raw) - len(compact_masked) <= 8
+                    and _is_subsequence(compact_masked, compact_raw)
+                ):
+                    text = raw_joined
+        return text
 
     image_items = [
         item for item in items
