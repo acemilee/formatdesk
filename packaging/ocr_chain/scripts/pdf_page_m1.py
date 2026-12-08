@@ -1454,6 +1454,51 @@ def assemble(
             max(rbox[2], ibox[2]), max(rbox[3], ibox[3]),
         )
 
+    # 左右并排的子图若被版面切成两个相邻图区、却共用同一个居中的主图题，
+    # 合并为一个图区，让主图题只出现一次、子图题各归其图。两张独立插图各有
+    # 自己的窄图题时不会被合并（居中主图题相对合并后的宽度必须足够宽）。
+    def _x_overlap_ratio(box_a: tuple, box_b: tuple) -> float:
+        inter = min(box_a[2], box_b[2]) - max(box_a[0], box_b[0])
+        smaller = min(box_a[2] - box_a[0], box_b[2] - box_b[0])
+        return inter / smaller if smaller > 0 else 0.0
+
+    merge_title_re = re.compile(r"^(图|表|Fig\.?|Figure)\s*[0-9]")
+    merged_any = True
+    while merged_any:
+        merged_any = False
+        for first_index in range(len(regions)):
+            if merged_any:
+                break
+            for second_index in range(first_index + 1, len(regions)):
+                left, right = regions[first_index], regions[second_index]
+                lbox, rbox = left["box"], right["box"]
+                if lbox[0] > rbox[0]:
+                    lbox, rbox = rbox, lbox
+                gap = rbox[0] - lbox[2]
+                inter_y = min(lbox[3], rbox[3]) - max(lbox[1], rbox[1])
+                min_height = min(lbox[3] - lbox[1], rbox[3] - rbox[1])
+                if gap < -5 or gap > 400 or inter_y <= 0.6 * min_height:
+                    continue
+                union = (
+                    min(lbox[0], rbox[0]), min(lbox[1], rbox[1]),
+                    max(lbox[2], rbox[2]), max(lbox[3], rbox[3]),
+                )
+                below = [
+                    title for title in figure_titles
+                    if merge_title_re.match(title_texts.get(title["region_id"], ""))
+                    and union[3] - 10 <= _center(_box_of(title))[1] <= union[3] + 330
+                    and _x_overlap_ratio(union, _box_of(title)) >= 0.6
+                ]
+                if len(below) != 1:
+                    continue
+                regions[first_index] = {
+                    "images": left["images"] + right["images"],
+                    "box": union,
+                }
+                regions.pop(second_index)
+                merged_any = True
+                break
+
     consumed_titles: set[str] = set()
     figure_pairs: list[dict] = []
     main_title_re = re.compile(r"^(图|表|Fig\.?|Figure)\s*[0-9]")
@@ -1519,6 +1564,13 @@ def assemble(
             region["images"],
             key=lambda item: (_center(_box_of(item))[1], _center(_box_of(item))[0]),
         )
+        # 逗号式图题回退可能选中子图题本身：图题与子图题同文时不再重复输出图题。
+        caption_norm = _normalize_caption(str(caption or "")).strip()
+        if caption_norm and any(
+            _normalize_caption(text).strip() == caption_norm
+            for text in (image_captions or {}).values()
+        ):
+            caption = ""
         figure_pairs.append({"images": images, "caption": caption, "image_captions": image_captions})
 
     # 单个宽图区里并排多张子图、每张各带主图题时，按图题 x 中心切分图区，逐图挂题输出。
