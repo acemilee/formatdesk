@@ -396,7 +396,21 @@ def _header_math_cell(cell: str) -> str:
     return f"{prefix}${match.group('base')}_{{{sub}}}{suffix}".strip()
 
 
+def _drop_empty_leading_rows(rows: list[list[str]]) -> list[list[str]]:
+    """丢掉表格顶部全空的行。
+
+    扫描页的表格外框常是双线；网格检测会把“外框与表头之间”的窄条识别成
+    一行（第25页表 1.4 首行为三个空串）。全空行没有信息，且会让 Markdown
+    的表头变成空行，统一在生成前剔除。
+    """
+    index = 0
+    while index < len(rows) and all(not str(cell).strip() for cell in rows[index]):
+        index += 1
+    return rows[index:]
+
+
 def build_markdown(rows: list[list[str]]) -> str:
+    rows = _drop_empty_leading_rows(rows)
     if not rows:
         return ""
     width = max(len(row) for row in rows)
@@ -410,6 +424,7 @@ def build_markdown(rows: list[list[str]]) -> str:
 
 
 def build_html(rows: list[list[str]]) -> str:
+    rows = _drop_empty_leading_rows(rows)
     if not rows:
         return ""
     rows = [list(row) for row in rows]

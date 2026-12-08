@@ -1094,6 +1094,44 @@ def _raw_line_text(
     return best[1] if best else None
 
 
+def _raw_block_text(
+    lines: list[tuple[tuple[float, float, float, float], str]],
+    box: tuple[float, float, float, float],
+) -> str | None:
+    """把落在同一块内的多条未涂白 OCR 行按从左到右拼成一个整串。
+
+    `_raw_line_text` 只取“最接近的一条”，会把被拆成两半的标题（章封面
+    “第5章” + “环流器和隔离器”）丢掉前半。这里按纵向中心落在块内、横向
+    有重叠取候选，按 x 排序；相邻两段间隙大于约 0.35 字高时补一个空格。
+    """
+    if not lines:
+        return None
+    x1, y1, x2, y2 = box
+    candidates: list[tuple[float, float, str]] = []
+    for line_box, text in lines:
+        cy = (line_box[1] + line_box[3]) / 2.0
+        if not (y1 - 4.0 <= cy <= y2 + 4.0):
+            continue
+        if min(x2, line_box[2]) - max(x1, line_box[0]) <= 0:
+            continue
+        candidates.append((line_box[0], line_box[2], text))
+    if not candidates:
+        return None
+    candidates.sort(key=lambda item: item[0])
+    pieces: list[str] = []
+    last_x2: float | None = None
+    height = max(1.0, y2 - y1)
+    for left, right, text in candidates:
+        text = text.strip()
+        if not text:
+            continue
+        if last_x2 is not None and left - last_x2 > height * 0.35 and pieces:
+            pieces.append(" ")
+        pieces.append(text)
+        last_x2 = right
+    return "".join(pieces).strip() or None
+
+
 def _recover_greek_inline(
     row_formulas: list[tuple[dict, tuple[float, float, float, float], str]],
     group_box: tuple[float, float, float, float],
@@ -1951,6 +1989,9 @@ def assemble(
         block_inlines = [
             item for item in inline_items
             if _inside(_center(_box_of(item)), block_box, 6.0)
+            # 识别失败的行内公式（latex 为空）不参与标题完整性判断：否则
+            # 章封面的大号“5”被误检为公式时会挡住未涂白标题回填（p100）。
+            and inline_latex.get(str(item.get("region_id")))
         ]
         row_texts: list[str] = []
         for group in _visual_rows(ordered_lines):
@@ -1999,7 +2040,7 @@ def assemble(
             # 标题常因行框边缘被裁掉一个字（“互调的测量”→“调的测量”）。未涂白
             # OCR 对整行标题识别更完整；标题不含行内公式时以更长的未涂白文本为准。
             if raw_lines and not block_inlines:
-                raw_title = _raw_line_text(raw_lines, block_box)
+                raw_title = _raw_block_text(raw_lines, block_box)
                 if raw_title:
                     raw_title = raw_title.strip()
                     compact_raw = re.sub(r"\s+", "", raw_title)
