@@ -2175,7 +2175,7 @@ def assemble(
         if is_title:
             # 标题常因行框边缘被裁掉一个字（“互调的测量”→“调的测量”）。未涂白
             # OCR 对整行标题识别更完整；标题不含行内公式时以更长的未涂白文本为准。
-            if raw_lines and not block_inlines:
+            if raw_lines:
                 raw_title = _raw_block_text(raw_lines, block_box)
                 if raw_title:
                     raw_title = raw_title.strip()
@@ -2192,24 +2192,44 @@ def assemble(
                     )
                     candidate = f"{prefix_text}{raw_title_body}"
                     compact_candidate = re.sub(r"\s+", "", candidate)
-                    # 涂白页偶尔把标题里的一个字符擦成孤立的拉丁字母（p135
-                    # “7.5 i通过式功率测量技术”）：未涂白标题与之仅差这个残影时，
-                    # 以未涂白文本为准，不必等它更长。
-                    compact_without_stray = re.sub(
-                        r"(?<=[0-9])([iIl1])(?=[\u4e00-\u9fffA-Za-z])", "", compact_text
-                    )
-                    if len(compact_candidate) > len(compact_text) or (
-                        compact_without_stray == compact_candidate
-                        and compact_candidate != compact_text
-                    ):
-                        text = candidate
-                    elif len(compact_text) == len(compact_candidate) + 1 and _is_subsequence(
-                        compact_candidate, compact_text
-                    ):
-                        # 涂白页 OCR 偶尔在标题里凭空插入一个字（p130
-                        # “7.2 身射频功率的定义”）。未涂白标题正好比它少一字
-                        # 且是它的子序列时，以未涂白为准。
-                        text = candidate
+                    if not block_inlines:
+                        # 涂白页偶尔把标题里的一个字符擦成孤立的拉丁字母（p135
+                        # “7.5 i通过式功率测量技术”）：未涂白标题与之仅差这个残影时，
+                        # 以未涂白文本为准，不必等它更长。
+                        compact_without_stray = re.sub(
+                            r"(?<=[0-9])([iIl1])(?=[\u4e00-\u9fffA-Za-z])", "", compact_text
+                        )
+                        if len(compact_candidate) > len(compact_text) or (
+                            compact_without_stray == compact_candidate
+                            and compact_candidate != compact_text
+                        ):
+                            text = candidate
+                        elif len(compact_text) == len(compact_candidate) + 1 and _is_subsequence(
+                            compact_candidate, compact_text
+                        ):
+                            # 涂白页 OCR 偶尔在标题里凭空插入一个字（p130
+                            # “7.2 身射频功率的定义”）。未涂白标题正好比它少一字
+                            # 且是它的子序列时，以未涂白为准。
+                            text = candidate
+                    if block_inlines or "$" in compact_text:
+                        # 标题夹行内公式时，掩膜版把公式挖成洞、片段可能错序
+                        # （p166 “Hot S22”指标、大信号 S 参数测量），还会把
+                        # 编号后的残留字符读成 “,9”；未涂白整行文本含公式字符
+                        # 且中文顺序完整时采用未涂白文本。
+                        stripped_compact = re.sub(r"\$[^$]*\$", "", compact_text)
+                        cjk_text = "".join(
+                            ch for ch in stripped_compact if "\u4e00" <= ch <= "\u9fff"
+                        )
+                        cjk_candidate = "".join(
+                            ch for ch in compact_candidate if "\u4e00" <= ch <= "\u9fff"
+                        )
+                        if (
+                            cjk_text
+                            and len(cjk_text) >= 4
+                            and len(cjk_text) - 2 <= len(cjk_candidate) <= len(cjk_text) + 6
+                            and _is_subsequence(cjk_text, cjk_candidate)
+                        ):
+                            text = candidate
             # 章标题规范：去重后保留“第N章 标题”之间的一个空格。
             text = re.sub(r"^(第[0-9一二三四五六七八九十百]+章)\s*章?\s*", r"\1 ", text).strip()
             # 数字编号后紧跟中文时补一个空格（如 “9.4天馈系统” → “9.4 天馈系统”）。
