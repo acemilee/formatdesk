@@ -1971,7 +1971,12 @@ def assemble(
                     # 保留涂白文本里的编号前缀，只替换标题文字部分。
                     prefix = re.match(r"^\d+(?:\.\d+)*\s*", text)
                     prefix_text = prefix.group(0) if prefix else ""
-                    candidate = f"{prefix_text}{raw_title}"
+                    # 未涂白行有时本身已带编号（p73“3.1 Wilkinson…”），直接拼
+                    # 前缀会得到“3.1 3.1 …”；先把未涂白文本开头的编号剥掉。
+                    raw_title_body = (
+                        re.sub(r"^\s*\d+(?:\.\d+)*\s*", "", raw_title) if prefix_text else raw_title
+                    )
+                    candidate = f"{prefix_text}{raw_title_body}"
                     compact_candidate = re.sub(r"\s+", "", candidate)
                     # 涂白页偶尔把标题里的一个字符擦成孤立的拉丁字母（p135
                     # “7.5 i通过式功率测量技术”）：未涂白标题与之仅差这个残影时，
