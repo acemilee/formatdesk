@@ -96,6 +96,4 @@ pwsh -File dependencies\bootstrap-ocr-support.ps1 -SupportDir F:\formatdesk\ocr-
 - **规则与提案模板**：`docs/UPSTREAM-POLICY.md`。
 - **测试**：`tests/test_upstream_alignment.py`（基线一致、覆盖核心文件、白名单可追溯、官方脚本不含裁图标记）。
 - **升级上游**：`python -B packaging/check_upstream_alignment.py --write-baseline --upstream-dir <解包目录> --version vX.Y.Z --source-zip <zip SHA-256>`，并在 HANDOFF 记录。
-
-
-
+- **抽样迭代（2026-12-08 第 11 轮）**：抽样页 30/101/127/155/195/220（seed 20261224，54.8/17.8/22.2/52.6/50.7/30.6 s）。p101 小节标题“5.2 环流器及隔离器的基本指标及定义”被涂白 OCR 多插“H”，而掩膜版比未涂白文本更长，旧回填规则不采用未涂白文本；新增 `_recheck_suspect_headings`（`_SUSPECT_TITLE_RE` 命中“第章”或编号后粘拉丁字母时，裁未涂白标题条复跑 RapidOCR，候选与掩膜版逐字对齐、按视觉行 x 排序拼接后回填）修复。验收 p101/p130/p100：p101 仅标题变化，p130/p100 与基线 diff 0；p30 表 1.2 的 `<br>` 多行表头正常，p127/155/195/220 正常。p138 页首续句“功率计的最大不同之处。”为跨页分页产物、p23 的 `100fit` 为模型 token 级残差，均保留 D4 人工兜底。本轮只改外部脚本（运行副本 `pdf_page_m1.py` 同步为 `D9A00C7A…`），本机 exe 二进制不变 `F66B3A97…`（按“每两轮”规则下一轮重打）；安装版 exe `--worker` 冒烟 p100（45.7 s，输出“第5章 环流器和隔离器”）与 p130（80.6 s，输出“7.2 射频功率的定义”）。提交 `d94a81e`，白名单与 `--strict` 已同步。
