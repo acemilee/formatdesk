@@ -1100,6 +1100,86 @@ def _is_subsequence(short: str, long: str) -> bool:
     return all(char in iterator for char in short)
 
 
+# 标题可疑模式：章号丢失（“第章”），或编号后多出一个粘在中文前的拉丁字母
+# （p101 “5.2 H环流器及隔离器…”）。命中时对标题块局部重新 OCR。
+_SUSPECT_TITLE_RE = re.compile(
+    r"第章|(?:(?<=\s)|^)[A-Za-z](?=[\u4e00-\u9fff])"
+)
+
+
+def _recheck_suspect_headings(
+    blocks: list[dict],
+    page_png: Path,
+    work_dir: Path,
+) -> tuple[int, int]:
+    """对可疑标题块做局部未涂白 OCR 复核，返回 (复核数, 修正数)。
+
+    整页未涂白 OCR 只在页面含公式时才跑；没有公式的页面标题一旦被涂白
+    OCR 多插字（p101），就没有参照可换。这里只对命中可疑模式的标题裁图
+    单独识别，成本约 0.05–0.2 s/条，不改变其余页面。
+    """
+    from PIL import Image
+
+    checked = 0
+    changed = 0
+    for block in blocks:
+        if block.get("type") != "section_heading":
+            continue
+        text = str(block.get("text") or "")
+        if not _SUSPECT_TITLE_RE.search(text):
+            continue
+        box = block.get("box") or []
+        if len(box) != 4:
+            continue
+        checked += 1
+        x1, y1, x2, y2 = (float(value) for value in box)
+        crop_dir = work_dir / "title_recheck"
+        crop_dir.mkdir(parents=True, exist_ok=True)
+        crop_path = crop_dir / f"{block.get('region_id')}.png"
+        try:
+            with Image.open(page_png) as page_image:
+                page_image.crop(
+                    (max(0, int(x1) - 6), max(0, int(y1) - 6),
+                     int(x2) + 6, int(y2) + 6)
+                ).save(crop_path)
+            result = run_engine(get_engine("rapidocr"), crop_path, timeout_s=120.0)
+            if os.environ.get("FORMATDESK_TITLE_DEBUG"):
+                with (crop_dir / "debug.log").open("a", encoding="utf-8") as handle:
+                    handle.write(
+                        f"{block.get('region_id')} ok={result.get('ok')} "
+                        f"items={len(result.get('items') or [])} "
+                        f"raw={[i.get('text') for i in (result.get('items') or [])]}\n"
+                    )
+        except Exception as exc:  # 复核失败保留原文本
+            print(f"[m1] 标题复核失败 {block.get('region_id')}: {exc}", flush=True)
+            continue
+        picked_items: list[tuple[float, str]] = []
+        for item in result.get("items") or []:
+            item_text = str(item.get("text") or "").strip()
+            if not item_text:
+                continue
+            item_box = _line_box(item)
+            left = item_box[0] if item_box else 0.0
+            picked_items.append((left, item_text))
+        picked = [text for _, text in sorted(picked_items)]
+        if not picked:
+            continue
+        candidate = " ".join(picked)
+        compact_candidate = re.sub(r"\s+", "", candidate)
+        compact_text = re.sub(r"\s+", "", text)
+        adopt = len(compact_candidate) > len(compact_text) or (
+            len(compact_text) == len(compact_candidate) + 1
+            and _is_subsequence(compact_candidate, compact_text)
+        )
+        if not adopt or compact_candidate == compact_text:
+            continue
+        candidate = re.sub(r"^(第[0-9一二三四五六七八九十百]+章)\s*章?\s*", r"\1 ", candidate).strip()
+        candidate = re.sub(r"^(\d+(?:\.\d+)*)(?=[\u4e00-\u9fff])", r"\1 ", candidate).strip()
+        block["text"] = candidate
+        changed += 1
+    return checked, changed
+
+
 def _raw_block_text(
     lines: list[tuple[tuple[float, float, float, float], str]],
     box: tuple[float, float, float, float],
@@ -2615,6 +2695,11 @@ def main() -> int:
     _, blocks, stats = assemble(
         layout, text_result, formulas, number_texts, table_results, raw_text_result
     )
+    headings_checked, headings_corrected = _recheck_suspect_headings(
+        blocks, page_png, work_dir
+    )
+    stats["headings_rechecked"] = headings_checked
+    stats["headings_corrected"] = headings_corrected
     figure_dir = out_dir / "images"
     figure_index = 0
     for block in blocks:
