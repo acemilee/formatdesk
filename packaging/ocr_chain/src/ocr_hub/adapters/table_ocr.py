@@ -851,27 +851,24 @@ def recognize_table(page_image, gray, block: dict, math_backfill: bool = False) 
 
     # 合并区的文字常常在格线处被截断（如“上限”被切成“上降”落到相邻格），
     # 用合并后整块区域重新识别一次，结果非空才替换拼接文本。
+    # 合并区可能含多行（如表 6.3 组表头“当…变化 /（假设…）”），单行识别器
+    # 直接吃整块会串成乱码，所以仍按文本行切开分别识别。
     if union_runs:
-        union_crops = []
+        union_lines: list[list[str]] = []
         for row, start, end in union_runs:
             top = ys[row] + 3
             bottom = ys[row + 1] - 3
             left = xs[start] + 3
             right = xs[end + 1] - 3
             if bottom - top < 6 or right - left < 6:
-                union_crops.append(None)
+                union_lines.append([])
                 continue
-            union_crops.append(_prepare_cell(crop_image[top:bottom, left:right]))
-        pending = [(index, crop) for index, crop in enumerate(union_crops) if crop is not None]
-        if pending:
-            results = _get_recognizer().predict(
-                [crop for _, crop in pending], batch_size=8
-            )
-            for (index, _), result in zip(pending, results):
-                text = _prediction_text(result)
-                if text:
-                    row, start, end = union_runs[index]
-                    cell_lines[(row, start)] = [text]
+            rect = {"row": 0, "col": 0, "x1": left, "y1": top, "x2": right, "y2": bottom}
+            got = _recognize_cells(crop_image, [rect], (0, 0))
+            union_lines.append([line for line in (got[0] if got else []) if line])
+        for (row, start, end), lines in zip(union_runs, union_lines):
+            if lines:
+                cell_lines[(row, start)] = lines
 
     # 多行单元格展开成多个子行（数据块内多行文字），回填过公式的行保持单行。
     output_grid: list[list[str]] = []
