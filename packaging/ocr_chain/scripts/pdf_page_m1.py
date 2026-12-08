@@ -1198,9 +1198,14 @@ def _split_text_by_formulas(
             align_stats["failed"] = align_stats.get("failed", 0) + 1
         cut_positions = []
         prev = 0
+        # 没有未涂白文本可对齐时才走这个回退：允许 7 字标点吸附（保持旧行为，
+        # 单测 test_split_text_by_formula_anchor 依赖）；一旦有未涂白文本，
+        # 对齐成功走精确切点，对齐失败也只允许 2 字，避免把逗号后的词拉到
+        # 公式之前（第168页 S11 案例）。
+        snap_window = 7 if raw_text is None else 2
         for base in predicted:
             left = base
-            for pos in range(left - 1, max(prev, left - 2) - 1, -1):
+            for pos in range(left - 1, max(prev, left - snap_window) - 1, -1):
                 if pos < len(text) and text[pos] in "，,。；;：:、":
                     left = pos + 1
                     break

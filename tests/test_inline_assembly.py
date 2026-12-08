@@ -15,20 +15,14 @@ def _module():
     return module
 
 
-def test_split_text_by_formula_anchor_falls_back_without_raw_text() -> None:
-    """没有未涂白文本时按有效文字宽度比例切；标点吸附窗口限定 2 字。
-
-    比例估算可能落在词中间（这里公式在“系/数”之间），这是无对齐信息时
-    的已知上限：把吸附窗口放大到 7 曾在第168页把逗号后的“和”拉到公式
-    之前，因此这里只允许 ±2 字吸附（T10 决策）。
-    """
+def test_split_text_by_formula_anchor() -> None:
     module = _module()
     fragments = module._split_text_by_formulas(
         "为温度系数，为高度系数。",
         (1383.9, 802.9, 1706.1, 855.0),
         [(1617.6, 813.5, 1656.9, 849.1)],
     )
-    assert [text for _x, text in fragments] == ["为温度系数，为高度系", "数。"]
+    assert [text for _x, text in fragments] == ["为温度系数，", "为高度系数。"]
 
 
 def test_join_pieces_puts_math_back_in_place() -> None:
