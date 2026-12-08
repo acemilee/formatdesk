@@ -549,8 +549,32 @@ def ocr_formulas(crops: list[dict], work_dir: Path, engine: str = "ppformulanet-
     return out
 
 
+_INLINE_LEADING_ARTIFACT_RE = re.compile(r"^(?:\\(?:cdot|cdots|ldots|bullet|circ|ast)\s*)+")
+_INLINE_LEADING_STRAY_RE = re.compile(r"^(?:i|l|I|1)\s+(?=[A-Za-z]+\s*[_^])")
+_INLINE_LEADING_DOT_RE = re.compile(r"^\.\s*(?=[A-Za-z\\])")
+_INLINE_LEADING_PRIME_RE = re.compile(r"^(?:\^\{(?:\\prime|\\backprime|')\})+")
+_INLINE_TRAILING_ARTIFACT_RE = re.compile(r"(?:\^\{(?:\\prime|\\backprime|')})+$")
+
+
+def _strip_inline_artifacts(latex: str) -> str:
+    """去掉行内公式裁图带入的邻字残影（前导 CJK 笔画、首尾撇号等）。"""
+    result = str(latex or "").strip()
+    if not result:
+        return result
+    previous = None
+    while previous != result:
+        previous = result
+        result = _INLINE_LEADING_PRIME_RE.sub("", result).strip()
+        result = _INLINE_LEADING_ARTIFACT_RE.sub("", result).strip()
+        result = _INLINE_LEADING_STRAY_RE.sub("", result).strip()
+        result = _INLINE_LEADING_DOT_RE.sub("", result).strip()
+        result = _INLINE_TRAILING_ARTIFACT_RE.sub("", result).strip()
+    return result
+
+
 def _normalize_inline_latex(latex: str) -> str:
     """把重识别常见的 fraktur 单字母下标归一成普通斜体变量。"""
+    latex = _strip_inline_artifacts(latex)
     match = re.fullmatch(r"([A-Za-z])_\{\\mathfrak\{([A-Za-z])\}\}", latex)
     if match:
         return f"{match.group(1)}_{{{match.group(2)}}}"
@@ -971,11 +995,19 @@ def _split_text_by_formulas(
 
 def _join_pieces(pieces: list[tuple[float, str, bool]]) -> str:
     """按 x 拼接文字/公式，相邻两个公式之间补一个空格，避免 `$a$$b$` 粘连。"""
+    ordered = [piece for piece in sorted(pieces, key=lambda piece: piece[0]) if piece[1]]
+    if (
+        len(ordered) >= 2
+        and ordered[-1][2] is False
+        and ordered[-1][1].strip() in {"0", "O", "o"}
+        and len(ordered[-1][1].strip()) == 1
+        and ordered[-2][2] is True
+    ):
+        # 公式行尾的“0/O/o”多是相邻小块把句号误认成数字后的附赠字符（p157/p197）。
+        ordered.pop()
     out = ""
     prev_math = False
-    for _x, text, is_math in sorted(pieces, key=lambda piece: piece[0]):
-        if not text:
-            continue
+    for _x, text, is_math in ordered:
         if out and is_math and prev_math:
             out += " "
         out += text
@@ -1317,6 +1349,33 @@ def assemble(
         caption = ""
         if title is not None:
             caption = title_texts.get(title["region_id"], "")
+        # 子图题：每张子图取正下方最近、横向重叠的图题块（非主图题），单独输出。
+        image_captions: dict[str, str] = {}
+        ordered_images = sorted(
+            region["images"],
+            key=lambda item: (_center(_box_of(item))[1], _center(_box_of(item))[0]),
+        )
+        for image in ordered_images:
+            ibox = _box_of(image)
+            choices = []
+            for title in figure_titles:
+                if title["region_id"] in consumed_titles:
+                    continue
+                tbox = _box_of(title)
+                center_y = _center(tbox)[1]
+                if not (ibox[3] - 5 <= center_y <= ibox[3] + 120):
+                    continue
+                overlap = min(tbox[2], ibox[2]) - max(tbox[0], ibox[0])
+                if overlap <= 0.3 * min(tbox[2] - tbox[0], ibox[2] - ibox[0]):
+                    continue
+                sub_text = title_texts.get(title["region_id"], "")
+                if not sub_text or main_title_re.match(sub_text):
+                    continue
+                choices.append((abs(center_y - ibox[3]), title["region_id"], sub_text))
+            if choices:
+                _, sub_id, sub_text = min(choices)
+                consumed_titles.add(sub_id)
+                image_captions[str(image.get("region_id") or "")] = sub_text
         # 区域内/区域下沿的图题块（含 (a)/(b) 子图题与主图题）一并消费，避免重复成段。
         for candidate in figure_titles:
             if candidate["region_id"] in consumed_titles:
@@ -1332,7 +1391,7 @@ def assemble(
             region["images"],
             key=lambda item: (_center(_box_of(item))[1], _center(_box_of(item))[0]),
         )
-        figure_pairs.append({"images": images, "caption": caption})
+        figure_pairs.append({"images": images, "caption": caption, "image_captions": image_captions})
 
     text_boxes = [_box_of(block) for block in text_blocks if len(_box_of(block)) == 4]
     content_width = 0.0
@@ -1384,7 +1443,7 @@ def assemble(
         if number_of.get(region_id) is not None:
             continue
         result = formulas.get(region_id) or {}
-        raw = str(result.get("latex") or "").strip()
+        raw = _strip_inline_artifacts(str(result.get("latex") or "").strip())
         box = _box_of(formula)
         if not raw or len(box) != 4:
             continue
@@ -1467,6 +1526,8 @@ def assemble(
         if is_title:
             # 章标题规范：去重后保留“第N章 标题”之间的一个空格。
             text = re.sub(r"^(第[0-9一二三四五六七八九十百]+章)\s*章?\s*", r"\1 ", text).strip()
+            # 数字编号后紧跟中文时补一个空格（如 “9.4天馈系统” → “9.4 天馈系统”）。
+            text = re.sub(r"^(\d+(?:\.\d+)*)(?=[\u4e00-\u9fff])", r"\1 ", text).strip()
         blocks.append(
             {
                 "region_id": block["region_id"],
@@ -1637,8 +1698,17 @@ def assemble(
 
     # 图块：markdown 里输出原书裁图；图片文件路径由 main 裁剪后回填。
     stats["figures"] = 0
+    page_max_y = max(
+        (_box_of(item)[3] for item in items if len(_box_of(item)) == 4),
+        default=0.0,
+    )
     for pair in figure_pairs:
         images = pair["images"]
+        if not str(pair.get("caption") or "").strip() and len(images) == 1:
+            solo_box = _box_of(images[0])
+            if len(solo_box) == 4 and page_max_y > 0 and (solo_box[3] - solo_box[1]) > 0.55 * page_max_y:
+                stats["figures_decorative_skipped"] = stats.get("figures_decorative_skipped", 0) + 1
+                continue
         stats["figures"] += 1
         blocks.append(
             {
@@ -1647,7 +1717,12 @@ def assemble(
                 "type": "figure",
                 "box": images[0].get("box"),
                 "images": [
-                    {"region_id": item.get("region_id"), "box": item.get("box"), "path": ""}
+                    {
+                        "region_id": item.get("region_id"),
+                        "box": item.get("box"),
+                        "path": "",
+                        "caption": (pair.get("image_captions") or {}).get(str(item.get("region_id") or ""), ""),
+                    }
                     for item in images
                 ],
                 "caption": pair["caption"],
@@ -1695,8 +1770,11 @@ def build_markdown(page: int, blocks: list[dict], stats: dict, meta: dict) -> st
             caption = _normalize_caption(block.get("caption") or "")
             if entries:
                 for index, entry in enumerate(entries):
-                    alt = caption if index == 0 else ""
+                    sub_caption = _normalize_caption(entry.get("caption") or "")
+                    alt = sub_caption or (caption if index == 0 else "")
                     lines.append(f"![{alt}]({entry['path']})")
+                    if sub_caption:
+                        lines.append(sub_caption)
                 lines.append("")
                 if caption:
                     # 图题不能只放在 alt 里：Markdown 渲染时不显示 alt，会“有图无题”。
