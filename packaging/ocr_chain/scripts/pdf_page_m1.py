@@ -45,6 +45,7 @@ PADDLE_ENV = {
 }
 TEXT_LABELS = {
     "text",
+    "doc_title",  # 章封面大标题（PP-DocLayout 对整页大标题的标注）
     "paragraph_title",
     "figure_title",
     "reference",
@@ -2176,7 +2177,7 @@ def assemble(
         if not text:
             continue
         score = round(sum(row["score"] for row in lines) / len(lines), 4) if lines else 0.0
-        is_title = block.get("label") == "paragraph_title"
+        is_title = block.get("label") in {"paragraph_title", "doc_title"}
         if is_title:
             # 标题常因行框边缘被裁掉一个字（“互调的测量”→“调的测量”）。未涂白
             # OCR 对整行标题识别更完整；标题不含行内公式时以更长的未涂白文本为准。
