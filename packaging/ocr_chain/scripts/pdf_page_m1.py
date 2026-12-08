@@ -522,6 +522,83 @@ def ocr_number_crop(crop: Path) -> dict:
     return run_engine(get_engine("rapidocr"), crop, timeout_s=120.0)
 
 
+def _estimate_display_em(text: str) -> float:
+    """按字形宽度粗略估算一段文字的显示宽度（以行高 1em 为单位）。"""
+    total = 0.0
+    for char in text:
+        if ord(char) > 0x2E7F:
+            total += 1.0
+        elif char in "，。、；：！？“”‘’（）《》【】…—·":
+            total += 0.6
+        else:
+            total += 0.55
+    return total
+
+
+def _recover_short_lines(masked_png: Path, text_result: dict, work_dir: Path) -> tuple[dict, int]:
+    """长行被 RapidOCR 压成符号时，用 PaddleOCR 对整行条带复核；仅替换明显变长的行。"""
+    from PIL import Image
+
+    items = [dict(item) for item in text_result.get("items") or []]
+    heights = []
+    for item in items:
+        box = _line_box(item)
+        if box is not None:
+            heights.append(box[3] - box[1])
+    if not heights:
+        return text_result, 0
+    heights.sort()
+    median_h = heights[len(heights) // 2]
+    if median_h <= 0:
+        return text_result, 0
+    recheck_dir = work_dir / "text_recheck"
+    recheck_dir.mkdir(parents=True, exist_ok=True)
+    checked = 0
+    changed = 0
+    for index, item in enumerate(items):
+        box = _line_box(item)
+        if box is None:
+            continue
+        x0, y0, x1, y1 = box
+        width = x1 - x0
+        height = y1 - y0
+        if height < 24 or width < 6 * height:
+            continue
+        recognized = _estimate_display_em(str(item.get("text") or ""))
+        if recognized >= 0.55 * (width / height):
+            continue
+        if checked >= 4:
+            break
+        checked += 1
+        with Image.open(masked_png) as page:
+            crop = page.crop(
+                (max(0, int(x0) - 4), max(0, int(y0) - 3), int(x1) + 4, int(y1) + 3)
+            )
+        strip_path = recheck_dir / f"line-{index:03d}.png"
+        crop.save(strip_path)
+        try:
+            result = run_engine(get_engine("paddleocr"), strip_path, timeout_s=180.0)
+        except Exception as exc:  # 复核失败时保留原识别
+            print(f"[m1] 短行复核失败 {index}: {exc}", flush=True)
+            continue
+        texts = [
+            str(line.get("text") or "").strip()
+            for line in result.get("items") or []
+            if str(line.get("text") or "").strip()
+        ]
+        candidate = "".join(texts)
+        if len(candidate) > len(str(item.get("text") or "")) + 2:
+            item["text"] = candidate
+            item["score"] = max(float(item.get("score") or 0.0), 0.6)
+            item["rechecked"] = True
+            changed += 1
+    if checked:
+        print(f"[m1] 短行复核 {checked} 行，补全 {changed} 行", flush=True)
+    merged = dict(text_result)
+    merged["items"] = items
+    return merged, changed
+
+
 def ocr_formulas(crops: list[dict], work_dir: Path, engine: str = "ppformulanet-plus-m", sr: str = "none") -> dict[str, dict]:
     """批量识别行间公式；返回 region_id -> 结果。"""
     if not crops:
@@ -1444,6 +1521,61 @@ def assemble(
         )
         figure_pairs.append({"images": images, "caption": caption, "image_captions": image_captions})
 
+    # 单个宽图区里并排多张子图、每张各带主图题时，按图题 x 中心切分图区，逐图挂题输出。
+    split_pairs: list[dict] = []
+    for pair in figure_pairs:
+        pair_images = pair["images"]
+        if len(pair_images) != 1:
+            split_pairs.append(pair)
+            continue
+        ibox = _box_of(pair_images[0])
+        if len(ibox) != 4:
+            split_pairs.append(pair)
+            continue
+        attached = [
+            title for title in figure_titles
+            if main_title_re.match(title_texts.get(title["region_id"], ""))
+            and ibox[3] - 10 <= _center(_box_of(title))[1] <= ibox[3] + 330
+            and min(_box_of(title)[2], ibox[2]) - max(_box_of(title)[0], ibox[0]) > 60
+        ]
+        attached.sort(key=lambda title: _center(_box_of(title))[0])
+        centers = [_center(_box_of(title))[0] for title in attached]
+        caption_texts = {title_texts.get(title["region_id"], "").strip() for title in attached}
+        if os.environ.get("FORMATDESK_DEBUG_FIG"):
+            print(
+                f"[figsplit] {pair_images[0].get('region_id')} attached={[title['region_id'] for title in attached]} "
+                f"centers={[round(center, 1) for center in centers]} caption={pair.get('caption')!r} "
+                f"texts={sorted(caption_texts)} ibox={[round(value, 1) for value in ibox]}",
+                flush=True,
+            )
+        if not 2 <= len(attached) <= 6 or str(pair.get("caption") or "").strip() not in caption_texts:
+            split_pairs.append(pair)
+            continue
+        if any(center < ibox[0] - 20 or center > ibox[2] + 20 for center in centers):
+            split_pairs.append(pair)
+            continue
+        if any(second - first < 120 for first, second in zip(centers, centers[1:])):
+            split_pairs.append(pair)
+            continue
+        edges = [ibox[0]] + [(first + second) / 2 for first, second in zip(centers, centers[1:])] + [ibox[2]]
+        segments = [
+            (edges[index], ibox[1], edges[index + 1], ibox[3])
+            for index in range(len(edges) - 1)
+        ]
+        if any(segment[2] - segment[0] < 150 for segment in segments):
+            split_pairs.append(pair)
+            continue
+        rid = str(pair_images[0].get("region_id") or "")
+        for index, (title, segment) in enumerate(zip(attached, segments)):
+            consumed_titles.add(title["region_id"])
+            split_pairs.append({
+                "images": [{"region_id": f"{rid}#{index + 1}", "box": segment, "label": "image"}],
+                "caption": title_texts.get(title["region_id"], ""),
+                "image_captions": {},
+            })
+        stats["figures_split_by_caption"] = stats.get("figures_split_by_caption", 0) + len(attached) - 1
+    figure_pairs = split_pairs
+
     text_boxes = [_box_of(block) for block in text_blocks if len(_box_of(block)) == 4]
     content_width = 0.0
     if text_boxes:
@@ -1984,6 +2116,7 @@ def main() -> int:
     ]
     masked = mask_page(page_png, layout, work_dir, debug=args.debug)
     text_result = ocr_text(masked)
+    text_result, _lines_rechecked = _recover_short_lines(masked, text_result, work_dir)
 
     items = layout_items
     number_items = [item for item in items if item.get("label") == "formula_number" and item.get("crop")]

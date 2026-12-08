@@ -457,6 +457,15 @@ def _prepare_cell(crop, border: int = 8):
 # 用收紧到墨迹的版本复核。
 _SUSPECT_CELL_RE = re.compile(r"^\d+[A-Z]{1,3}$")
 _UNIT_CELL_RE = re.compile(r"^\d+\s+[A-Za-z][A-Za-z0-9/%.]*$")
+# “1 MHz”被识别成“IMHz/IMHZ”：数字 1 在紧邻单位时会被看成大写 I。
+_UNIT_LEADING_ONE_RE = re.compile(r"^[Il](?=(?:[MGk])?[Hh][Zz]$)")
+
+
+def _normalize_cell_unit(text: str) -> str:
+    """把“IMHz/IMHZ”这类单位值的前导 I 还原成 1（不动数学片段）。"""
+    if not text or "$" in text:
+        return text
+    return _UNIT_LEADING_ONE_RE.sub("1", text)
 
 
 def _tight_cell(crop, border: int = 2):
@@ -525,18 +534,34 @@ def _prediction_text(result) -> str:
 
 
 def _recognize_cells(
-    image, rects: list[dict], table_box: tuple[int, int], pad: int = 6
+    image,
+    rects: list[dict],
+    table_box: tuple[int, int],
+    pad: int = 6,
+    row_spans: dict[tuple[int, int], int] | None = None,
+    ys: list[int] | None = None,
 ) -> list[list[str]]:
-    """逐格裁图并按文本行切开，再一次性批量识别；返回每格的行文本列表。"""
+    """逐格裁图并按文本行切开，再一次性批量识别；返回每格的行文本列表。
+
+    row_spans 给出竖跨合并的表头格：值 >1 表示该格向下合并了几行，识别时
+    裁切到合并后的整高；值 0 表示被上方的合并格覆盖、跳过识别。
+    """
     ox, oy = table_box
     cell_line_crops: list[list] = []
     cell_images: list = []
     flat: list = []
     for rect in rects:
+        span = (row_spans or {}).get((rect["row"], rect["col"]))
+        if span == 0:
+            cell_line_crops.append([])
+            cell_images.append(None)
+            continue
         x1 = max(0, ox + rect["x1"] + pad)
         x2 = min(image.shape[1], ox + rect["x2"] - pad)
         y1 = max(0, oy + rect["y1"] + pad)
         y2 = min(image.shape[0], oy + rect["y2"] - pad)
+        if span and span > 1 and ys is not None and rect["row"] + span < len(ys):
+            y2 = min(image.shape[0], ys[rect["row"] + span] - pad)
         if x2 - x1 < 4 or y2 - y1 < 4:
             cell_line_crops.append([])
             cell_images.append(None)
@@ -575,7 +600,113 @@ def _recognize_cells(
             text = _prediction_text(result)
             if _UNIT_CELL_RE.fullmatch(text):
                 per_cell[index] = [text]
+    for lines in per_cell:
+        for position, line in enumerate(lines):
+            lines[position] = _normalize_cell_unit(line)
     return per_cell
+
+
+def _vertical_merge_spans(binary, xs: list[int], ys: list[int]) -> dict[tuple[int, int], int]:
+    """找出“局部横线”造成的竖跨表头格。
+
+    两级表头里，组表头下方的横线往往只画在部分列带上（如“落入接收频段的
+    杂散辐射上限”下面只有接收频段等三列有横线）。这条横线在未画到的列带
+    里并不分隔单元格，若按整行切分会把“系统制式/发射频段”这类竖跨格切成
+    上下两半、各自识别成残片。这里逐列检查每条内部横线是否真实存在，
+    返回竖跨起止信息：{(row, col): span}，被覆盖的行记 0。
+    """
+    rows = len(ys) - 1
+    cols = len(xs) - 1
+    spans: dict[tuple[int, int], int] = {}
+    if rows < 2 or cols < 1:
+        return spans
+    height, width = binary.shape
+    absent: dict[tuple[int, int], bool] = {}
+    for line_index in range(1, rows):
+        y = ys[line_index]
+        strip = binary[max(0, y - 2) : min(height, y + 3), :]
+        if strip.shape[0] < 2:
+            continue
+        for column in range(cols):
+            x1 = max(0, xs[column] + 3)
+            x2 = min(width, xs[column + 1] - 3)
+            if x2 - x1 < 10:
+                continue
+            band = strip[:, x1:x2]
+            coverage = float((band > 0).any(axis=0).mean()) if band.size else 1.0
+            if coverage < 0.45:
+                absent[(line_index, column)] = True
+    for column in range(cols):
+        group_start = 0
+        for line_index in range(1, rows):
+            if absent.get((line_index, column)):
+                continue
+            if line_index - 1 > group_start:
+                spans[(group_start, column)] = line_index - group_start
+                for covered in range(group_start + 1, line_index):
+                    spans[(covered, column)] = 0
+            group_start = line_index
+        if rows - 1 > group_start:
+            spans[(group_start, column)] = rows - group_start
+            for covered in range(group_start + 1, rows):
+                spans[(covered, column)] = 0
+    return spans
+
+
+def _with_header_lines(binary, ys: list[int]) -> list[int]:
+    """补检“只画在部分列上”的表头横线。
+
+    两级表头的组表头横线常只画在部分列带上，投影覆盖率不到 detect_grid 的
+    阈值而漏检，整段表头被当成一个高行。若表头行明显高于常规行（≥1.6 倍），
+    在其行带里找一条长横线（最长连续着墨段占表宽 ≥30%）补作行边界。
+    """
+    height, width = binary.shape
+    rows = len(ys) - 1
+    if rows < 2 or width < 40:
+        return ys
+    heights = [ys[i + 1] - ys[i] for i in range(rows)]
+    others = sorted(heights[1:])
+    baseline = others[len(others) // 2] if others else heights[0]
+    if baseline <= 0:
+        return ys
+    extra: list[int] = []
+    for row in range(min(rows, 3)):
+        if heights[row] < baseline * 1.6:
+            continue
+        start = ys[row] + max(2, heights[row] // 4)
+        stop = ys[row] + heights[row] * 3 // 4
+        best_y, best_run = 0, 0
+        for y in range(max(1, start), min(height - 1, stop)):
+            if min(abs(y - value) for value in ys + extra) < 6:
+                continue
+            band = binary[y - 1 : y + 2, :] > 0
+            ink = band.any(axis=0)
+            first = None
+            last = None
+            gap = 0
+            longest = 0
+            for x, painted in enumerate(ink):
+                if painted:
+                    if first is None:
+                        first = x
+                    last = x
+                    gap = 0
+                    longest = max(longest, last - first + 1)
+                else:
+                    gap += 1
+                    if gap > 2 and first is not None:
+                        first = None
+                        last = None
+                        gap = 0
+            if first is not None:
+                longest = max(longest, last - first + 1)
+            if longest > best_run:
+                best_y, best_run = y, longest
+        if best_y and best_run >= width * 0.30:
+            extra.append(best_y)
+    if not extra:
+        return ys
+    return sorted(set(ys + extra))
 
 
 def _band_has_vertical_line(
@@ -649,10 +780,14 @@ def recognize_table(page_image, gray, block: dict, math_backfill: bool = False) 
     xs, xs_padded = _complete_edges(xs, grid_width)
     ys, ys_padded = _complete_edges(ys, grid_height)
     grid_padded = xs_padded or ys_padded
+    ys = _with_header_lines(binary, ys)
     rects = cell_rects(xs, ys, binary.shape[1], binary.shape[0])
     if len(xs) < 2 or len(ys) < 2 or not rects:
         raise RuntimeError(f"未检测到表格格线（竖线 {len(xs)} 条，横线 {len(ys)} 条）")
-    line_texts = _recognize_cells(crop_image, rects, (0, 0))
+    row_spans = _vertical_merge_spans(binary, xs, ys)
+    line_texts = _recognize_cells(
+        crop_image, rects, (0, 0), row_spans=row_spans, ys=ys
+    )
     texts = ["".join(lines) for lines in line_texts]
     math_stats = {"enabled": False, "candidates": 0, "applied": 0, "rejected": 0}
     if math_backfill:
@@ -669,34 +804,74 @@ def recognize_table(page_image, gray, block: dict, math_backfill: bool = False) 
     for key, index in index_of.items():
         if texts[index] and texts[index] != "".join(line_texts[index]):
             cell_lines[key] = [texts[index]]
-    merged_cells: set[tuple[int, int]] = set()
     bad_verticals = detect_grid_bad_verticals(binary)
+    merged_cells: set[tuple[int, int]] = set()
     merged_header = False
+    merge_runs: list[tuple[int, int, int]] = []
     for row in range(rows):
+        run_start = None
+        run_end = None
         for column in range(1, cols):
-            if (row, column) not in cell_lines:
-                continue
             if _band_has_vertical_line(binary, xs, ys, column, row):
-                continue
-            if (row, column - 1) in merged_cells:
-                continue
-            left = cell_lines.get((row, column - 1))
-            right = cell_lines.pop((row, column), [])
-            # 表头带：竖线其实位于合并区中间且左格已是数学回填，保持原样，
-            # 避免把 `$F_{t}$` 与相邻单元格再拼坏。
-            if (
-                row == 0
-                and column - 1 < len(bad_verticals)
-                and bad_verticals[column - 1] == 1
-                and any("$" in str(part) for part in (left or []) + right)
-            ):
-                merged_header = True
-                cell_lines[(row, column)] = right
-                continue
-            cell_lines[(row, column - 1)] = ["".join((left or []) + right)]
+                if run_start is not None:
+                    merge_runs.append((row, run_start, run_end))
+                    run_start = run_end = None
+            else:
+                if run_start is None:
+                    run_start = column - 1
+                run_end = column
+        if run_start is not None:
+            merge_runs.append((row, run_start, run_end))
+    union_runs: list[tuple[int, int, int]] = []
+    for row, start, end in merge_runs:
+        if end <= start:
+            continue
+        parts = [cell_lines.get((row, column), []) for column in range(start, end + 1)]
+        joined = "".join("".join(part) for part in parts)
+        if not joined:
+            continue
+        # 表头带里数学回填过的合并格保持原样，避免拼坏 `$F_{t}$`。
+        if (
+            row == 0
+            and any("$" in "".join(part) for part in parts)
+            and any(
+                0 <= column - 1 < len(bad_verticals) and bad_verticals[column - 1] == 1
+                for column in range(start + 1, end + 1)
+            )
+        ):
+            merged_header = True
+            continue
+        if row == 0:
+            merged_header = True
+        cell_lines[(row, start)] = [joined]
+        for column in range(start + 1, end + 1):
+            cell_lines.pop((row, column), None)
             merged_cells.add((row, column))
-            if row == 0:
-                merged_header = True
+        union_runs.append((row, start, end))
+
+    # 合并区的文字常常在格线处被截断（如“上限”被切成“上降”落到相邻格），
+    # 用合并后整块区域重新识别一次，结果非空才替换拼接文本。
+    if union_runs:
+        union_crops = []
+        for row, start, end in union_runs:
+            top = ys[row] + 3
+            bottom = ys[row + 1] - 3
+            left = xs[start] + 3
+            right = xs[end + 1] - 3
+            if bottom - top < 6 or right - left < 6:
+                union_crops.append(None)
+                continue
+            union_crops.append(_prepare_cell(crop_image[top:bottom, left:right]))
+        pending = [(index, crop) for index, crop in enumerate(union_crops) if crop is not None]
+        if pending:
+            results = _get_recognizer().predict(
+                [crop for _, crop in pending], batch_size=8
+            )
+            for (index, _), result in zip(pending, results):
+                text = _prediction_text(result)
+                if text:
+                    row, start, end = union_runs[index]
+                    cell_lines[(row, start)] = [text]
 
     # 多行单元格展开成多个子行（数据块内多行文字），回填过公式的行保持单行。
     output_grid: list[list[str]] = []
