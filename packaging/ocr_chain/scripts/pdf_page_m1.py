@@ -1628,6 +1628,52 @@ def assemble(
         stats["figures_split_by_caption"] = stats.get("figures_split_by_caption", 0) + len(attached) - 1
     figure_pairs = split_pairs
 
+    # 横向并排的两张独立插图各带自己的主图题时，按图逐张挂题输出（p135 图 7.6/图 7.7）。
+    # 若图区里已有子图题（(a)/(b) 等），说明它们是同一张组合图，保持原样。
+    per_image_pairs: list[dict] = []
+    for pair in figure_pairs:
+        pair_images = pair["images"]
+        if len(pair_images) < 2 or pair.get("image_captions"):
+            per_image_pairs.append(pair)
+            continue
+        matched: list[tuple[dict, dict]] = []
+        used_titles: set[str] = set()
+        matched_ok = True
+        for image in pair_images:
+            ibox = _box_of(image)
+            options: list[tuple[float, dict]] = []
+            for title in figure_titles:
+                text = str(title_texts.get(title["region_id"], "")).strip()
+                if not main_title_re.match(text) or title["region_id"] in used_titles:
+                    continue
+                tbox = _box_of(title)
+                center_y = _center(tbox)[1]
+                if not (ibox[3] - 10 <= center_y <= ibox[3] + 150):
+                    continue
+                overlap = min(tbox[2], ibox[2]) - max(tbox[0], ibox[0])
+                if overlap < 0.6 * min(tbox[2] - tbox[0], ibox[2] - ibox[0]):
+                    continue
+                options.append((abs(center_y - ibox[3]), title))
+            if not options:
+                matched_ok = False
+                break
+            options.sort(key=lambda item: item[0])
+            title = options[0][1]
+            used_titles.add(title["region_id"])
+            matched.append((image, title))
+        if not matched_ok or len(matched) != len(pair_images):
+            per_image_pairs.append(pair)
+            continue
+        for image, title in matched:
+            per_image_pairs.append(
+                {
+                    "images": [image],
+                    "caption": title_texts.get(title["region_id"], ""),
+                    "image_captions": {},
+                }
+            )
+    figure_pairs = per_image_pairs
+
     text_boxes = [_box_of(block) for block in text_blocks if len(_box_of(block)) == 4]
     content_width = 0.0
     if text_boxes:
