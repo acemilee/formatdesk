@@ -592,6 +592,48 @@ def _recover_short_lines(masked_png: Path, text_result: dict, work_dir: Path) ->
             item["score"] = max(float(item.get("score") or 0.0), 0.6)
             item["rechecked"] = True
             changed += 1
+    short_checked = 0
+    short_changed = 0
+    for index, item in enumerate(items):
+        if item.get("rechecked"):
+            continue
+        box = _line_box(item)
+        if box is None:
+            continue
+        x0, y0, x1, y1 = box
+        text = str(item.get("text") or "").strip()
+        if not text or len(text) > 3:
+            continue
+        if x1 - x0 < 60:
+            continue
+        if short_checked >= 4:
+            break
+        short_checked += 1
+        with Image.open(masked_png) as page:
+            crop = page.crop((max(0, int(x0) - 4), max(0, int(y0) - 3), int(x1) + 4, int(y1) + 3))
+        strip_path = recheck_dir / f"short-{index:03d}.png"
+        crop.save(strip_path)
+        try:
+            result = run_engine(get_engine("rapidocr"), strip_path, timeout_s=120.0)
+        except Exception as exc:  # 复核失败时保留原识别
+            print(f"[m1] 短词复核失败 {index}: {exc}", flush=True)
+            continue
+        texts = [
+            str(line.get("text") or "").strip()
+            for line in result.get("items") or []
+            if str(line.get("text") or "").strip()
+        ]
+        candidate = " ".join(texts).strip()
+        suffix = candidate[len(text):] if candidate.startswith(text) else ""
+        if suffix.strip() and re.fullmatch(r"[0-9 .,·]+", suffix.strip()):
+            continue
+        if len(candidate) > len(text) + 1 and not re.search(r"[\\^_{}]", candidate):
+            item["text"] = candidate
+            item["score"] = max(float(item.get("score") or 0.0), 0.6)
+            item["rechecked"] = True
+            short_changed += 1
+    if short_checked:
+        print(f"[m1] 短词复核 {short_checked} 行，补全 {short_changed} 行", flush=True)
     if checked:
         print(f"[m1] 短行复核 {checked} 行，补全 {changed} 行", flush=True)
     merged = dict(text_result)
