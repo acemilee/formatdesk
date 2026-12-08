@@ -1094,6 +1094,12 @@ def _raw_line_text(
     return best[1] if best else None
 
 
+def _is_subsequence(short: str, long: str) -> bool:
+    """short 是否为 long 的子序列（允许 long 中多出若干字符）。"""
+    iterator = iter(long)
+    return all(char in iterator for char in short)
+
+
 def _raw_block_text(
     lines: list[tuple[tuple[float, float, float, float], str]],
     box: tuple[float, float, float, float],
@@ -2066,6 +2072,13 @@ def assemble(
                         compact_without_stray == compact_candidate
                         and compact_candidate != compact_text
                     ):
+                        text = candidate
+                    elif len(compact_text) == len(compact_candidate) + 1 and _is_subsequence(
+                        compact_candidate, compact_text
+                    ):
+                        # 涂白页 OCR 偶尔在标题里凭空插入一个字（p130
+                        # “7.2 身射频功率的定义”）。未涂白标题正好比它少一字
+                        # 且是它的子序列时，以未涂白为准。
                         text = candidate
             # 章标题规范：去重后保留“第N章 标题”之间的一个空格。
             text = re.sub(r"^(第[0-9一二三四五六七八九十百]+章)\s*章?\s*", r"\1 ", text).strip()
