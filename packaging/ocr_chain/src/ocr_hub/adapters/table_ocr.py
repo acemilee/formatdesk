@@ -409,8 +409,32 @@ def _drop_empty_leading_rows(rows: list[list[str]]) -> list[list[str]]:
     return rows[index:]
 
 
+def _merge_first_column_wrap_rows(rows: list[list[str]]) -> list[list[str]]:
+    """表头首列折断时并回上一行。
+
+    跨页续表/合并表头的首列有时被网格拆成两行（如“方向性”+“/dB”），
+    Markdown 会把“/dB”当成独立的一行表头。只含首列、且很短的这种行并回
+    上一行首列；正文里真正的横向合并说明行通常更长，保持原样。
+    """
+    merged: list[list[str]] = []
+    for row in rows:
+        cells = [str(cell) for cell in row]
+        non_empty = [index for index, cell in enumerate(cells) if cell.strip()]
+        if (
+            merged
+            and len(non_empty) == 1
+            and non_empty[0] == 0
+            and len(cells[0].strip()) <= 8
+            and str(merged[-1][0]).strip()
+        ):
+            merged[-1][0] = f"{str(merged[-1][0]).strip()} {cells[0].strip()}".strip()
+            continue
+        merged.append(cells)
+    return merged
+
+
 def build_markdown(rows: list[list[str]]) -> str:
-    rows = _drop_empty_leading_rows(rows)
+    rows = _merge_first_column_wrap_rows(_drop_empty_leading_rows(rows))
     if not rows:
         return ""
     width = max(len(row) for row in rows)
@@ -424,7 +448,7 @@ def build_markdown(rows: list[list[str]]) -> str:
 
 
 def build_html(rows: list[list[str]]) -> str:
-    rows = _drop_empty_leading_rows(rows)
+    rows = _merge_first_column_wrap_rows(_drop_empty_leading_rows(rows))
     if not rows:
         return ""
     rows = [list(row) for row in rows]
