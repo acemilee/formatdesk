@@ -19,6 +19,7 @@ M3（阶段 A.5）：补一道 Pix2Text MFD-1.5 行内公式检测，把 plus-L 
 from __future__ import annotations
 
 import argparse
+import difflib
 import json
 import math
 import os
@@ -512,8 +513,8 @@ def detect_inline_formulas(page_png: Path, layout: dict, work_dir: Path, dpi: in
     return info
 
 
-def ocr_text(masked_png: Path) -> dict:
-    print("[m1] 正文识别（rapidocr，涂白后的整页）…", flush=True)
+def ocr_text(masked_png: Path, label: str = "涂白后的整页") -> dict:
+    print(f"[m1] 正文识别（rapidocr，{label}）…", flush=True)
     return run_engine(get_engine("rapidocr"), masked_png, timeout_s=600.0)
 
 
@@ -788,17 +789,93 @@ def _visual_rows(segments: list[dict]) -> list[list[dict]]:
     return [sorted(group, key=lambda item: item["box"][0]) for group in groups]
 
 
+def _insert_sites_from_raw(text: str, raw_text: str) -> list[tuple[int, str]]:
+    """未涂白行相对涂白行“多出来”的片段，即公式残影及其插入位置。"""
+    if not raw_text or raw_text == text:
+        return []
+    sites: list[tuple[int, str]] = []
+    matcher = difflib.SequenceMatcher(None, text, raw_text, autojunk=False)
+    for tag, i1, _i2, j1, j2 in matcher.get_opcodes():
+        if tag != "insert":
+            continue
+        piece = raw_text[j1:j2]
+        if not piece.strip():
+            continue
+        # 行首/行尾混入的相邻行文字（以汉字开头）不是公式残影；以拉丁字母、
+        # 数字或数学符号开头的混合片段（如“S11（输入VSWR)。”）是公式残影，
+        # 保留其插入点，由切点对齐负责舍弃多余的字。
+        if re.match(r"[\u4e00-\u9fff]", piece.lstrip()):
+            continue
+        sites.append((i1, piece))
+    return sites
+
+
+def _aligned_cuts(
+    holes: list[tuple[float, float]],
+    predicted: list[int],
+    text: str,
+    raw_text: str | None,
+) -> list[int] | None:
+    """用未涂白行文本校正切点；不可信时返回 None，交给比例+标点回退。"""
+    sites = _insert_sites_from_raw(text, raw_text or "")
+    if len(sites) < len(holes):
+        return None
+    cuts: list[int] = []
+    cursor = 0
+    last_pos = 0
+    for expected in predicted:
+        best: tuple[int, int] | None = None
+        for site_index in range(cursor, len(sites)):
+            pos = sites[site_index][0]
+            if pos < last_pos:
+                continue
+            if best is None or abs(pos - expected) < abs(best[1] - expected):
+                best = (site_index, pos)
+        if best is None or abs(best[1] - expected) > 8:
+            return None
+        cursor = best[0] + 1
+        last_pos = best[1]
+        cuts.append(best[1])
+    return cuts
+
+
+def _raw_line_text(
+    lines: list[tuple[tuple[float, float, float, float], str]],
+    box: tuple[float, float, float, float],
+) -> str | None:
+    """取与视觉行位置最接近的未涂白 OCR 行文本。"""
+    if not lines:
+        return None
+    x1, y1, x2, y2 = box
+    best: tuple[float, str] | None = None
+    for line_box, text in lines:
+        overlap = min(y2, line_box[3]) - max(y1, line_box[1])
+        if overlap <= 0:
+            continue
+        x_overlap = min(x2, line_box[2]) - max(x1, line_box[0])
+        if x_overlap <= 0:
+            continue
+        score = overlap + min(x_overlap, 50.0) * 0.01
+        if best is None or score > best[0]:
+            best = (score, text)
+    return best[1] if best else None
+
+
 def _split_text_by_formulas(
     text: str,
     box: tuple[float, float, float, float],
     formula_boxes: list[tuple[float, float, float, float]],
+    sibling_boxes: list[tuple[float, float, float, float]] | None = None,
+    raw_text: str | None = None,
+    align_stats: dict | None = None,
 ) -> list[tuple[float, str]]:
     """把一个横跨行内公式的 OCR 行框按公式位置切成文字片段。
 
     涂白后 RapidOCR 通常会在公式两侧断开；但遇到公式贴得很近、或底层模型
     返回一个覆盖公式的长行框时，整行会被当成一个 piece，公式 anchor 只能
-    排到整段之后。这里按公式框的 x 区间切分，并让公式之后的片段从公式
-    右边界开始参与排序。
+    排到整段之后。这里优先用同位置的“未涂白 OCR 行文本”对齐出公式在涂白
+    文本中的精确切点（下限/右限都受公式洞约束），失败再按有效文字宽度比例
+    估算并做距离 ≤2 的标点吸附。
     """
     if not text or not formula_boxes:
         return [(box[0], text)]
@@ -811,7 +888,16 @@ def _split_text_by_formulas(
         center_x = (fx1 + fx2) / 2.0
         if not (x1 < center_x < x2):
             continue
-        cuts.append((max(x1, fx1), min(x2, fx2)))
+        start, end = max(x1, fx1), min(x2, fx2)
+        # 同一视行可能被 OCR 拆成相邻两行：公式洞落在两行接缝处时，另一行的
+        # 起点已经给出了接缝，本行不再按该洞切分。否则本行末尾会被错误地
+        # 切成独立片段，公式插到它前面（p168“测量放大器 S22 的可能”）。
+        if sibling_boxes and any(
+            tuple(other) != box and start - 8.0 <= other[0] <= end + 80.0
+            for other in sibling_boxes
+        ):
+            continue
+        cuts.append((start, end))
     if not cuts:
         return [(x1, text)]
     cuts.sort()
@@ -820,20 +906,59 @@ def _split_text_by_formulas(
         if merged and start <= merged[-1][1] + 1.0:
             merged[-1] = (merged[-1][0], max(merged[-1][1], end))
         else:
-            merged.append((start, end))
+            merged.append((max(x1, start), min(x2, end)))
+    holes = [(start, end) for start, end in merged if end > start]
+    # 文字只占“行框宽 − 公式洞总宽”；用含洞的宽度做分母会把切点整体向左
+    # 偏移（p168：两处行内公式，切点偏 2 个汉字，公式插到“大”后而非
+    # “信号”后）。这里按洞之前的累计宽度折算有效文字宽度。
+    total_hole = sum(end - start for start, end in holes)
+    effective = max(1.0, width - total_hole)
+    predicted: list[int] = []
+    holes_before = 0.0
+    for start, _end in holes:
+        pos_in_text = (start - x1) - holes_before
+        left = int(round(len(text) * pos_in_text / effective))
+        left = max((predicted[-1] if predicted else 0), min(len(text), left))
+        predicted.append(left)
+        holes_before += _end - start
+
+    def _shift_open_bracket(pos: int) -> int:
+        """公式落在行首左括号之后时，把公式放到括号之前（括号属于后文）。"""
+        head = text[:pos].strip()
+        if head and len(head) <= 1 and head in "（(【[［":
+            return 0
+        return pos
+
+    aligned = _aligned_cuts(holes, predicted, text, raw_text)
+    if aligned is not None:
+        cut_positions = []
+        prev = 0
+        for pos in aligned:
+            pos = max(prev, _shift_open_bracket(pos))
+            cut_positions.append(pos)
+            prev = pos
+        if align_stats is not None:
+            align_stats["aligned"] = align_stats.get("aligned", 0) + 1
+    else:
+        if raw_text and align_stats is not None:
+            align_stats["failed"] = align_stats.get("failed", 0) + 1
+        cut_positions = []
+        prev = 0
+        for base in predicted:
+            left = base
+            for pos in range(left - 1, max(prev, left - 2) - 1, -1):
+                if pos < len(text) and text[pos] in "，,。；;：:、":
+                    left = pos + 1
+                    break
+            left = max(prev, _shift_open_bracket(min(len(text), left)))
+            left = max(prev, min(len(text), left))
+            cut_positions.append(left)
+            prev = left
 
     fragments: list[tuple[float, str]] = []
     prev = 0
     cursor_x = x1
-    for start, end in merged:
-        left = int(round(len(text) * (start - x1) / width))
-        left = max(prev, min(len(text), left))
-        # 长框里公式前的留白会让按比例算出的切点偏右；若公式前紧跟标点，
-        # 以标点为界更接近真实阅读位置（本页 F_a 前就是逗号）。
-        for pos in range(left - 1, max(prev, left - 7) - 1, -1):
-            if pos < len(text) and text[pos] in "，,。；;：:、":
-                left = pos + 1
-                break
+    for (_start, end), left in zip(holes, cut_positions):
         if left > prev:
             fragments.append((cursor_x, text[prev:left]))
         # 公式区已被涂白，不占正文字符；下一个文字片段仍从原索引继续。
@@ -1040,8 +1165,17 @@ def assemble(
     formulas: dict[str, dict],
     number_texts: dict[str, str],
     tables: dict[str, dict] | None = None,
+    raw_text_result: dict | None = None,
 ) -> tuple[str, list[dict], dict]:
     items = [dict(item) for item in layout.get("items") or []]
+    raw_lines: list[tuple[tuple[float, float, float, float], str]] = []
+    if raw_text_result:
+        for raw_item in raw_text_result.get("items") or []:
+            raw_text = str(raw_item.get("text") or "")
+            raw_box = _line_box(raw_item)
+            if raw_text and raw_box is not None:
+                raw_lines.append((raw_box, raw_text))
+    align_stats: dict = {}
     stats = {
         "layout_boxes": len(items),
         "labels": {},
@@ -1051,6 +1185,8 @@ def assemble(
         "inline_formulas": 0,
         "formula_failed": 0,
         "inline_formulas_with_latex": 0,
+        "inline_formulas_raw_aligned": 0,
+        "inline_formulas_raw_failed": 0,
     }
     for item in items:
         label = item.get("label") or "unknown"
@@ -1304,8 +1440,18 @@ def assemble(
                 row_formulas.append((item, fbox, latex))
             formula_boxes = [fbox for _item, fbox, _latex in row_formulas]
             pieces: list[tuple[float, str, bool]] = []
+            group_box = (
+                min(row["box"][0] for row in group),
+                top,
+                max(row["box"][2] for row in group),
+                bottom,
+            )
+            raw_line = _raw_line_text(raw_lines, group_box)
             for row in group:
-                for x, fragment in _split_text_by_formulas(row["text"], row["box"], formula_boxes):
+                sibling_boxes = [other["box"] for other in group]
+                for x, fragment in _split_text_by_formulas(
+                    row["text"], row["box"], formula_boxes, sibling_boxes, raw_line, align_stats
+                ):
                     if fragment:
                         pieces.append((x, fragment, False))
             for item, fbox, latex in row_formulas:
@@ -1512,6 +1658,8 @@ def assemble(
             }
         )
 
+    stats["inline_formulas_raw_aligned"] = align_stats.get("aligned", 0)
+    stats["inline_formulas_raw_failed"] = align_stats.get("failed", 0)
     blocks.sort(key=lambda block: (round(_center(_box_of(block))[1] / 10.0), _center(_box_of(block))[0]))
     return "", blocks, stats
 
@@ -1813,7 +1961,25 @@ def main() -> int:
 
     table_results = ocr_tables(page_png, layout, work_dir, force=args.force)
 
-    _, blocks, stats = assemble(layout, text_result, formulas, number_texts, table_results)
+    # 行内公式的精确插点：对未涂白原页再跑一次正文 OCR，用其行文本与涂白后
+    # 行文本对齐，得到公式在涂白文本中的真实切点（见 _aligned_cuts）。
+    raw_text_result = None
+    if page_formula_items or table_formula_items:
+        raw_cache = work_dir / f"{page_png.stem}.text-unmasked.json"
+        if raw_cache.is_file() and not args.force:
+            try:
+                raw_text_result = json.loads(raw_cache.read_text(encoding="utf-8"))
+            except (OSError, json.JSONDecodeError):
+                raw_text_result = None
+        if raw_text_result is None:
+            raw_text_result = ocr_text(page_png, "未涂白原页")
+            raw_cache.write_text(
+                json.dumps(raw_text_result, ensure_ascii=False, indent=2), encoding="utf-8"
+            )
+
+    _, blocks, stats = assemble(
+        layout, text_result, formulas, number_texts, table_results, raw_text_result
+    )
     figure_dir = out_dir / "images"
     figure_index = 0
     for block in blocks:
