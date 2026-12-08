@@ -1680,8 +1680,30 @@ def assemble(
     # 图块：先把同一图区内的多个 image/chart 聚成一个区域，再给区域配主图题、吞掉子图题。
     def _caption_text(block_id: str) -> str:
         rows = lines_by_block.get(block_id) or []
-        ordered = sorted(rows, key=lambda row: (row["box"][1], row["box"][0]))
-        return "".join(str(row.get("text") or "").strip() for row in ordered)
+        if not rows:
+            return ""
+        # 图题里常夹行内公式，涂白后同一视觉行被切成多个片段；片段框的 y 起点
+        # 会因括号/希腊字母等字形高度不同而相差几个像素，只按 y1 排序会把
+        # 后半段排到前面（p167 图 8.5 的“的设想（不可实现）图 8.5 …”）。
+        # 先按行中心 y 聚行，再在行内按 x 排序，保证阅读顺序。
+        heights = [row["box"][3] - row["box"][1] for row in rows]
+        heights.sort()
+        tolerance = max(6.0, (heights[len(heights) // 2] if heights else 20.0) * 0.6)
+        ordered_rows = sorted(rows, key=lambda row: (_center(row["box"])[1], row["box"][0]))
+        lines: list[list[dict]] = []
+        for row in ordered_rows:
+            center_y = _center(row["box"])[1]
+            if lines:
+                line_center = sum(_center(item["box"])[1] for item in lines[-1]) / len(lines[-1])
+                if abs(center_y - line_center) <= tolerance:
+                    lines[-1].append(row)
+                    continue
+            lines.append([row])
+        out: list[str] = []
+        for line in lines:
+            for row in sorted(line, key=lambda item: item["box"][0]):
+                out.append(str(row.get("text") or "").strip())
+        return "".join(out)
 
     image_items = [
         item for item in items
