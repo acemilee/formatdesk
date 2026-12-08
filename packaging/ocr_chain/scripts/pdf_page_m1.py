@@ -515,6 +515,32 @@ def detect_inline_formulas(page_png: Path, layout: dict, work_dir: Path, dpi: in
         )
         if len(added) >= INLINE_MAX:
             break
+    # MFD 偶尔把相邻符号/同一个公式拆出“父框+子框”：父框与子框横向重叠大于
+    # 纵向重叠、父框明显更大时，保留子框、丢弃父框，否则同一公式会被插两次
+    # 或挤占相邻公式的位置（p103 `S11/S22/S33`、p235 多子式）。
+    if len(added) > 1:
+        kept_added = []
+        for item in added:
+            box = tuple(item["box"])
+            area = (box[2] - box[0]) * (box[3] - box[1])
+            covered = False
+            for other in added:
+                if other is item:
+                    continue
+                obox = tuple(other["box"])
+                oarea = (obox[2] - obox[0]) * (obox[3] - obox[1])
+                inter_x = min(box[2], obox[2]) - max(box[0], obox[0])
+                inter_y = min(box[3], obox[3]) - max(box[1], obox[1])
+                if inter_x <= 0 or inter_y <= 0 or oarea <= 0:
+                    continue
+                covered_ratio = inter_x * inter_y / oarea
+                if covered_ratio >= 0.9 and area >= oarea * 1.8 and inter_x > inter_y:
+                    covered = True
+                    break
+            if not covered:
+                kept_added.append(item)
+        info["overlap_parents_dropped"] = len(added) - len(kept_added)
+        added = kept_added
     if added:
         items.extend(added)
         layout["items"] = items
@@ -1162,6 +1188,17 @@ def _split_text_by_formulas(
         else:
             merged.append((max(x1, start), min(x2, end)))
     holes = [(start, end) for start, end in merged if end > start]
+    # 涂白行框有时从“公式洞”内部起算（p103“和参数…”行：行框起点落在 S22 洞
+    # 里，文字实际从洞右侧开始）。此时行首的洞位于全部文字之前，不能用来切
+    # 分文本，只作为公式锚点；否则比例换算会把切点整体右移一个字。
+    char_width = width / max(1, len(text))
+    text_start = x1
+    for start, end in holes:
+        if start - x1 < char_width * 0.5 and end > text_start:
+            text_start = max(text_start, end)
+    if text_start > x1:
+        holes = [(start, end) for start, end in holes if start >= text_start - 1.0]
+        width = max(1.0, x2 - text_start)
     # 文字只占“行框宽 − 公式洞总宽”；用含洞的宽度做分母会把切点整体向左
     # 偏移（p168：两处行内公式，切点偏 2 个汉字，公式插到“大”后而非
     # “信号”后）。这里按洞之前的累计宽度折算有效文字宽度。
@@ -1170,7 +1207,7 @@ def _split_text_by_formulas(
     predicted: list[int] = []
     holes_before = 0.0
     for start, _end in holes:
-        pos_in_text = (start - x1) - holes_before
+        pos_in_text = (start - text_start) - holes_before
         left = int(round(len(text) * pos_in_text / effective))
         left = max((predicted[-1] if predicted else 0), min(len(text), left))
         predicted.append(left)
@@ -1216,7 +1253,7 @@ def _split_text_by_formulas(
 
     fragments: list[tuple[float, str]] = []
     prev = 0
-    cursor_x = x1
+    cursor_x = text_start
     for (_start, end), left in zip(holes, cut_positions):
         if left > prev:
             fragments.append((cursor_x, text[prev:left]))
