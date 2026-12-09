@@ -37,6 +37,26 @@
       "approved_by": "用户指令：第152/153页验收后同步运行环境（m03509）",
       "date": "2026-12-07",
       "commit": "9dbb655"
+    },
+    {
+      "kind": "modified",
+      "path": "src/formatdesk/__init__.py",
+      "reason": "发行版本号 v0.1.4 → v0.1.5（本地迭代发行版，2026-12-09）。仅改 __version__。",
+      "approved_by": [
+        "m12090"
+      ],
+      "date": "2026-12-09",
+      "commit": "963b9a0"
+    },
+    {
+      "kind": "modified",
+      "path": "packaging/formatdesk.nsi",
+      "reason": "发行版本号与安装源路径同步 v0.1.5：APP_VERSION 0.1.5、VIProductVersion 0.1.5.0、File 指向 build/package/v0.1.5/dist/FormatDesk/*.*。构建机无 NSIS，本机未产出 setup.exe（便携版发行，见 docs/RELEASE-v0.1.5.md）。",
+      "approved_by": [
+        "m12090"
+      ],
+      "date": "2026-12-09",
+      "commit": "963b9a0"
     }
   ]
 }
