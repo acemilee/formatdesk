@@ -1237,8 +1237,11 @@ def _recover_figure_subcaptions(
             if not candidates:
                 continue
             candidates.sort()
-            _, line_top, text = candidates[0]
-            entry["caption"] = text
+            texts = [text for _, _, text in candidates]
+            _, line_top, first_text = candidates[0]
+            entry["caption"] = first_text
+            if len(texts) > 1:
+                entry["subcaptions"] = texts
             if y1 + 20.0 < line_top < y2:
                 entry["box"] = [x1, y1, x2, line_top - 2.0]
             recovered += 1
@@ -2779,10 +2782,19 @@ def build_markdown(page: int, blocks: list[dict], stats: dict, meta: dict) -> st
             if entries:
                 for index, entry in enumerate(entries):
                     sub_caption = _normalize_caption(entry.get("caption") or "")
-                    alt = sub_caption or (caption if index == 0 else "")
+                    sub_captions = [
+                        _normalize_caption(text)
+                        for text in (entry.get("subcaptions") or [])
+                    ]
+                    sub_captions = [text for text in sub_captions if text] or (
+                        [sub_caption] if sub_caption else []
+                    )
+                    alt = sub_captions[0] if sub_captions else (
+                        caption if index == 0 else ""
+                    )
                     lines.append(f"![{alt}]({entry['path']})")
-                    if sub_caption:
-                        lines.append(sub_caption)
+                    for text_line in sub_captions:
+                        lines.append(text_line)
                 lines.append("")
                 if caption:
                     # 图题不能只放在 alt 里：Markdown 渲染时不显示 alt，会“有图无题”。
