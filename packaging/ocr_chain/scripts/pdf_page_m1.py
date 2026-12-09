@@ -1222,7 +1222,7 @@ def _recover_figure_subcaptions(
                 horizontal_overlap = min(x2, line_right) - max(x1, line_left)
                 if horizontal_overlap < 0.6 * line_width:
                     continue
-                candidates.append((center_y, line_box[1] + top, text))
+                candidates.append((center_y, line_box[1] + top, line_left, text, line_box[3] - line_box[1]))
             if not candidates:
                 continue
             candidates = [
@@ -1230,15 +1230,29 @@ def _recover_figure_subcaptions(
                 if not any(
                     len(compact_existing) > len(compact_candidate)
                     and compact_existing.startswith(compact_candidate)
-                    for compact_candidate in [re.sub(r"[\s（）()【】\[\]]", "", candidate[2])]
+                    for compact_candidate in [re.sub(r"[\s（）()【】\[\]]", "", candidate[3])]
                     for compact_existing in existing_captions
                 )
             ]
             if not candidates:
                 continue
-            candidates.sort()
-            texts = [text for _, _, text in candidates]
-            _, line_top, first_text = candidates[0]
+            # 先按视觉行分组（行内以中心距不超过半个行高归并），行内再从左到右排序，
+            # 例如 p73 “(a) 外形”“(b) 等效电路”在同一条题行上。
+            candidates.sort(key=lambda candidate: (candidate[0], candidate[2]))
+            ordered: list[tuple] = []
+            row: list[tuple] = []
+            row_center = 0.0
+            for candidate in candidates:
+                tolerance = 0.5 * candidate[4] if candidate[4] > 0 else 6.0
+                if row and abs(candidate[0] - row_center) > tolerance:
+                    ordered.extend(sorted(row, key=lambda item: item[2]))
+                    row = []
+                row.append(candidate)
+                row_center = sum(item[0] for item in row) / len(row)
+            if row:
+                ordered.extend(sorted(row, key=lambda item: item[2]))
+            texts = [candidate[3] for candidate in ordered]
+            _, line_top, _, first_text, _ = ordered[0]
             entry["caption"] = first_text
             if len(texts) > 1:
                 entry["subcaptions"] = texts
@@ -1251,7 +1265,7 @@ def _recover_figure_subcaptions(
 # 标题可疑模式：章号丢失（“第章”），或编号后多出一个粘在中文前的拉丁字母
 # （p101 “5.2 H环流器及隔离器…”）。命中时对标题块局部重新 OCR。
 _SUSPECT_TITLE_RE = re.compile(
-    r"第章|(?:(?<=\s)|^)[A-Za-z](?=[\u4e00-\u9fff])"
+    r"第章|(?:(?<=\s)|^)[A-Za-z]\s*(?=[\u4e00-\u9fff])"
 )
 
 
