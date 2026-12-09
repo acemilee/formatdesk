@@ -1147,6 +1147,104 @@ def _attach_raw_subcaptions(blocks: list[dict], raw_text_result: dict | None) ->
     return attached
 
 
+def _recover_figure_subcaptions(
+    blocks: list[dict], page_png: Path, work_dir: Path
+) -> int:
+    """图块内被版面并入的子图题：布局漏检时从图片条带 OCR 找回并裁掉题字。
+
+    p42 图 1.21 的“（b） 结构图”没有 figure_title 块，文字落在 image 块内部；
+    这里对没有子图题、且尺寸足够的图片裁底部条带 OCR，命中 (a)/(b)… 题行时
+    把它作为子图题，并把裁图下沿收窄到题行上沿，避免题字留在图片里。
+    """
+    from PIL import Image
+
+    recheck_dir = work_dir / "figure_recheck"
+    recovered = 0
+    existing_captions = [
+        re.sub(r"[\s（）()【】\[\]]", "", str(entry.get("caption") or ""))
+        for block in blocks
+        if block.get("type") == "figure"
+        for entry in (block.get("images") or [])
+        if str(entry.get("caption") or "").strip()
+    ]
+    for block in blocks:
+        if block.get("type") != "figure":
+            continue
+        for index, entry in enumerate(block.get("images") or []):
+            if str(entry.get("caption") or "").strip():
+                continue
+            box = entry.get("box") or []
+            if len(box) != 4:
+                continue
+            x1, y1, x2, y2 = (float(value) for value in box)
+            width, height = x2 - x1, y2 - y1
+            if width < 200.0 or height < 80.0:
+                continue
+            band_top = y2 - 0.35 * height - 30.0
+            band_bottom = y2 + 40.0
+            try:
+                with Image.open(page_png) as page_image:
+                    page_width, page_height = page_image.size
+                    left = max(0, int(x1))
+                    right = min(page_width, int(x2))
+                    top = max(0, int(band_top))
+                    bottom = min(page_height, int(band_bottom))
+                    if right - left < 80 or bottom - top < 30:
+                        continue
+                    recheck_dir.mkdir(parents=True, exist_ok=True)
+                    crop_path = recheck_dir / (
+                        f"{entry.get('region_id') or 'figure'}-{index}.png"
+                    )
+                    page_image.crop((left, top, right, bottom)).save(crop_path)
+            except OSError:
+                continue
+            try:
+                result = run_engine(get_engine("rapidocr"), crop_path, timeout_s=120.0)
+            except Exception as exc:  # 条带复核失败不影响主流程
+                print(f"[m1] 子图题复核失败 {crop_path.name}: {exc}", flush=True)
+                continue
+            candidates: list[tuple[float, float, str]] = []
+            for item in result.get("items") or []:
+                text = str(item.get("text") or "").strip()
+                line_box = _line_box(item)
+                if not text or line_box is None or len(text) > 40:
+                    continue
+                if not _SUB_CAPTION_LINE_RE.match(text):
+                    continue
+                center_y = _center(line_box)[1] + top
+                if not (band_top <= center_y <= band_bottom):
+                    continue
+                line_left = line_box[0] + left
+                line_right = line_box[2] + left
+                line_width = line_right - line_left
+                if line_width <= 0:
+                    continue
+                horizontal_overlap = min(x2, line_right) - max(x1, line_left)
+                if horizontal_overlap < 0.6 * line_width:
+                    continue
+                candidates.append((center_y, line_box[1] + top, text))
+            if not candidates:
+                continue
+            candidates = [
+                candidate for candidate in candidates
+                if not any(
+                    len(compact_existing) > len(compact_candidate)
+                    and compact_existing.startswith(compact_candidate)
+                    for compact_candidate in [re.sub(r"[\s（）()【】\[\]]", "", candidate[2])]
+                    for compact_existing in existing_captions
+                )
+            ]
+            if not candidates:
+                continue
+            candidates.sort()
+            _, line_top, text = candidates[0]
+            entry["caption"] = text
+            if y1 + 20.0 < line_top < y2:
+                entry["box"] = [x1, y1, x2, line_top - 2.0]
+            recovered += 1
+    return recovered
+
+
 # 标题可疑模式：章号丢失（“第章”），或编号后多出一个粘在中文前的拉丁字母
 # （p101 “5.2 H环流器及隔离器…”）。命中时对标题块局部重新 OCR。
 _SUSPECT_TITLE_RE = re.compile(
@@ -2989,6 +3087,7 @@ def main() -> int:
         layout, text_result, formulas, number_texts, table_results, raw_text_result
     )
     stats["raw_subcaptions"] = _attach_raw_subcaptions(blocks, raw_text_result)
+    stats["subcaptions_recovered"] = _recover_figure_subcaptions(blocks, page_png, work_dir)
     headings_checked, headings_corrected = _recheck_suspect_headings(
         blocks, page_png, work_dir
     )
