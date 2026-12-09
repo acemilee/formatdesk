@@ -498,6 +498,12 @@ _SUSPECT_CELL_RE = re.compile(r"^\d+[A-Z]{1,3}$")
 _UNIT_CELL_RE = re.compile(r"^\d+\s+[A-Za-z][A-Za-z0-9/%.]*$")
 # “1 MHz”被识别成“IMHz/IMHZ”：数字 1 在紧邻单位时会被看成大写 I。
 _UNIT_LEADING_ONE_RE = re.compile(r"^[Il](?=(?:[MGk])?[Hh][Zz]$)")
+# 正负误差范围“+2.4/-3.3”在窄格里可能把 “/” 读丢，粘成 “+2.41-3.3”；
+# 只复核这种“两个带符号数字粘在一起”的格子，且只有收紧后得到合法
+# “a/b” 范围形式才采用。
+_GLUED_RANGE_RE = re.compile(r"^[+\-]?\d+(?:\.\d+)?[+\-]\d+(?:\.\d+)?$")
+_RANGE_PAIR_RE = re.compile(r"^[+\-]?\d+(?:\.\d+)?/[+\-]?\d+(?:\.\d+)?$")
+
 
 
 def _normalize_cell_unit(text: str) -> str:
@@ -639,6 +645,32 @@ def _recognize_cells(
             text = _prediction_text(result)
             if _UNIT_CELL_RE.fullmatch(text):
                 per_cell[index] = [text]
+    # 正负误差范围复核：窄格里“+2.4/-3.3”的 “/” 可能被读丢成 “+2.41-3.3”。
+    glued: list[tuple[int, list]] = []
+    for index, lines in enumerate(per_cell):
+        if (
+            len(lines) == 1
+            and _GLUED_RANGE_RE.fullmatch(lines[0])
+            and cell_images[index] is not None
+        ):
+            cell = cell_images[index]
+            candidates = []
+            if cell.shape[0] > 8 and cell.shape[1] > 8:
+                candidates.append(_prepare_cell(cell[2:-2, 2:-2]))
+            candidates.append(_prepare_cell(cell))
+            candidates.append(_tight_cell(cell))
+            glued.append((index, candidates))
+    if glued:
+        flat_candidates = [crop for _, crops in glued for crop in crops]
+        results = recognizer.predict(flat_candidates, batch_size=8)
+        offset = 0
+        for index, crops in glued:
+            for position in range(len(crops)):
+                text = _prediction_text(results[offset + position])
+                if _RANGE_PAIR_RE.fullmatch(text):
+                    per_cell[index] = [text]
+                    break
+            offset += len(crops)
     for lines in per_cell:
         for position, line in enumerate(lines):
             lines[position] = _normalize_cell_unit(line)
