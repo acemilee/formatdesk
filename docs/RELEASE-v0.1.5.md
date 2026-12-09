@@ -10,17 +10,16 @@ v0.1.5 基于 `v0.1.4` 的本地迭代线，不引入上游新功能，重点是
 
 | 产物 | 大小 | SHA-256 |
 | --- | --- | --- |
-| `FormatDesk.exe`（v0.1.5，便携版，2026-12-09 GUI 修正） | 13,224,521 B | `04EA7663E84172FC59EEFF1E4734F72237D3D0E58C1525AC912A8F6D097C3C8D` |
-| `FormatDesk-0.1.5-portable.zip`（含 `FormatDesk.exe` + `_internal/`） | 248,241,563 B | `066A178A02C3C7090C4F6974F4E77CD2CE4B1E54E8352A8569C247E9E10E439E` |
+| `FormatDesk.exe`（v0.1.5，2026-12-09 GUI 修正） | 13,224,521 B | `04EA7663E84172FC59EEFF1E4734F72237D3D0E58C1525AC912A8F6D097C3C8D` |
 
-发布目录：`F:\formatdesk\releases\v0.1.5\`（便携 zip + 本说明 + SHA256SUMS.txt）。
+发布目录：`F:\formatdesk\releases\v0.1.5\`（仅 `FormatDesk.exe` + 本说明）。GitHub Release 只上传 exe，不提供便携 zip 与校验文件。
 
 构建：`E:\python313\python.exe -m PyInstaller --noconfirm --clean --distpath build\package\v0.1.5\dist --workpath build\package\v0.1.5\build packaging\formatdesk.spec`。
 安装包：构建机未安装 NSIS，本次不产出 `setup.exe`；如需安装器，用 `packaging\formatdesk.nsi` 在装有 NSIS 的机器上执行 `makensis`。
 
 ## 二、安装与运行
 
-1. 解压 `FormatDesk-0.1.5-portable.zip` 到本地目录（含 `_internal/`，目录约 520 MB）。
+1. 直接运行 `F:\formatdesk\FormatDesk.exe`；程序依赖同目录 `_internal/`（约 520 MB），该运行时目录不随 Release 分发，新机器需自行从已有安装或构建产物获取后替换 exe。
 2. 精修档需要本机 OCR 工作区 `%LOCALAPPDATA%\FormatDesk\ocr-support`（脚本、环境与模型约 2.3 GB），程序自动查找；速读档无需该工作区。
 3. 五条转换路线不变：R1 EPUB→MD、R2 MD→PDF、R3 EPUB→PDF、R4 PDF→MD、R5 Word→MD；R4 支持页码（`15-25`、`3,5,7-9`、`1-`、`-25`）与速读/精修两档。
 
@@ -68,4 +67,4 @@ v0.1.5 基于 `v0.1.4` 的本地迭代线，不引入上游新功能，重点是
 - 页码输入框展示完整语法：`15-25、3,5,7-9、1-、-25`（留空=全书），并加清空按钮与完整提示。
 - 保留已导入 PDF 再次转换：已完成/完成，有警告/失败/已取消的 R4 任务，在修改页码范围或识别档位后自动回到“待转换”，无需重新导入；旧结果路径清空，重新生成覆盖同名产物。
 - 验证：源码级 headless 断言通过；E2E p10 速读→完成、改 p12→待转换；安装版 --worker 烟测 p25 exit0 5.0s；随机抽样 4 页（14/35/110/153）正常。
-- 产物：exe 13,224,521 B `04EA7663E84172FC59EEFF1E4734F72237D3D0E58C1525AC912A8F6D097C3C8D`；portable zip 248,241,563 B `066A178A02C3C7090C4F6974F4E77CD2CE4B1E54E8352A8569C247E9E10E439E`。
+- 产物：exe 13,224,521 B `04EA7663E84172FC59EEFF1E4734F72237D3D0E58C1525AC912A8F6D097C3C8D`。
