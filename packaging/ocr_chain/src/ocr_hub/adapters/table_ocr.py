@@ -503,6 +503,29 @@ _UNIT_LEADING_ONE_RE = re.compile(r"^[Il](?=(?:[MGk])?[Hh][Zz]$)")
 # “a/b” 范围形式才采用。
 _GLUED_RANGE_RE = re.compile(r"^[+\-]?\d+(?:\.\d+)?[+\-]\d+(?:\.\d+)?$")
 _RANGE_PAIR_RE = re.compile(r"^[+\-]?\d+(?:\.\d+)?/[+\-]?\d+(?:\.\d+)?$")
+# 同一行多数格是“数字+单位”时，字母与数字粘连的格（表头 p81 的“SOdB”
+# 实为“50dB”）按行内单位语境再收紧复核一次。
+_UNIT_SUFFIXES = (
+    "dBm", "dBi", "dB", "GHz", "MHz", "kHz", "Hz",
+    "mW", "kW", "W", "mV", "kV", "V", "mA", "kA", "A", "Ω", "%", "℃",
+)
+_UNIT_DIGIT_CONFUSABLE = str.maketrans(
+    {"O": "0", "o": "0", "I": "1", "l": "1", "S": "5", "s": "5",
+     "B": "8", "Z": "2", "G": "6", "g": "9", "q": "9", "D": "0", "U": "0"}
+)
+
+
+def _split_numeric_unit(text: str) -> tuple[str, str] | None:
+    """把“数字+单位”拆成 (数字体, 单位)；不是这种形式时返回 None。"""
+    compact = text.replace(" ", "")
+    for unit in _UNIT_SUFFIXES:
+        if compact.endswith(unit) and len(compact) > len(unit):
+            body = compact[: -len(unit)]
+            if body and body.lstrip("+-").replace(".", "", 1).isdigit():
+                return body, unit
+            return None
+    return None
+
 
 
 
@@ -674,6 +697,65 @@ def _recognize_cells(
     for lines in per_cell:
         for position, line in enumerate(lines):
             lines[position] = _normalize_cell_unit(line)
+
+    # 同行单位语境复核：一行里多数格是“数字+单位”时，把字母/数字粘连的
+    # 同单位格（“SOdB”→“50dB”）用收紧裁图再识别一次；只有得到同单位
+    # 的合法数值才采用，避免把普通字母格改坏。
+    row_cells: dict[int, list[int]] = {}
+    for index, rect in enumerate(rects):
+        row_cells.setdefault(int(rect["row"]), []).append(index)
+    unit_candidates: list[tuple[int, str, list]] = []
+    seen: set[int] = set()
+    for indexes in row_cells.values():
+        unit_counts: dict[str, int] = {}
+        for index in indexes:
+            lines = per_cell[index]
+            if len(lines) == 1:
+                split = _split_numeric_unit(lines[0])
+                if split:
+                    unit_counts[split[1]] = unit_counts.get(split[1], 0) + 1
+        if not unit_counts:
+            continue
+        unit, count = max(unit_counts.items(), key=lambda pair: pair[1])
+        if count < 2:
+            continue
+        for index in indexes:
+            lines = per_cell[index]
+            if (
+                index in seen
+                or len(lines) != 1
+                or cell_images[index] is None
+                or _split_numeric_unit(lines[0])
+            ):
+                continue
+            compact = lines[0].replace(" ", "")
+            if not compact.endswith(unit):
+                continue
+            body = compact[: -len(unit)]
+            if not body or not any(ch.isalpha() for ch in body):
+                continue
+            normalized = body.translate(_UNIT_DIGIT_CONFUSABLE)
+            if not normalized.lstrip("+-").replace(".", "", 1).isdigit():
+                continue
+            cell = cell_images[index]
+            crops = []
+            if cell.shape[0] > 8 and cell.shape[1] > 8:
+                crops.append(_prepare_cell(cell[2:-2, 2:-2]))
+            crops.append(_prepare_cell(cell))
+            crops.append(_tight_cell(cell))
+            unit_candidates.append((index, unit, crops))
+            seen.add(index)
+    if unit_candidates:
+        flat_candidates = [crop for _, _, crops in unit_candidates for crop in crops]
+        results = recognizer.predict(flat_candidates, batch_size=8)
+        offset = 0
+        for index, unit, crops in unit_candidates:
+            for position in range(len(crops)):
+                split = _split_numeric_unit(_prediction_text(results[offset + position]))
+                if split and split[1] == unit:
+                    per_cell[index] = [split[0] + unit]
+                    break
+            offset += len(crops)
     return per_cell
 
 
