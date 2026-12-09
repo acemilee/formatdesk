@@ -2282,6 +2282,19 @@ def assemble(
                             and _is_subsequence(cjk_text, cjk_candidate)
                         ):
                             text = candidate
+                    # 章号被涂白页误检成行内公式或孤立字母（p110“第$f$章”、
+                    # p100“第章”）时，从完整未涂白标题里取回章号，只修章号，
+                    # 标题正文仍用涂白页的有序文本（未涂白整行可能片段错序）。
+                    if re.match(
+                        r"^第\s*(?:\$[^$]*\$|[A-Za-z])?\s*章", text
+                    ) and re.match(r"^第\s*[0-9一二三四五六七八九十百]+\s*章", raw_title):
+                        number = re.match(r"^第\s*([0-9一二三四五六七八九十百]+)\s*章", raw_title)
+                        text = re.sub(
+                            r"^第\s*(?:\$[^$]*\$|[A-Za-z])?\s*章",
+                            f"第{number.group(1)}章",
+                            text,
+                            count=1,
+                        )
             # 标题里的行内公式偶尔把中文括号也识别进公式（p122“效率（(η)）”），
             # 与标题自带的中文括号重复；去掉公式内的一对 ASCII 括号。
             text = re.sub(r"（\$\(([^$()]*)\)\$）", r"（$\1$）", text)
