@@ -2748,6 +2748,49 @@ def _split_formula_clusters(
     return result, split_count
 
 
+_NUMBERED_HEADING_FUSION_RE = re.compile(r"^(?P<num>\d+(?:\.\d+){0,3})(?P<rest>.*)$")
+
+
+def _fix_heading_number_fusion(blocks: list[dict]) -> int:
+    """相邻标题推出串号：模型偶尔把“6.2”识成“6.211”（与后一标题 6.2.1 撞号）。
+
+    仅当本标题编号末段不少于 3 位数字（明显是两段粘连）、后一标题比它多一段，
+    且本编号等于“后一标题去掉末段”的父级编号再加恰好 2 位数字时，改回父级编号。
+    """
+    headings = [b for b in blocks if b.get("type") == "section_heading"]
+    fixed = 0
+    for cur, nxt in zip(headings, headings[1:]):
+        text = str(cur.get("text") or "").strip()
+        nxt_text = str(nxt.get("text") or "").strip()
+        m_cur = _NUMBERED_HEADING_FUSION_RE.match(text)
+        m_nxt = _NUMBERED_HEADING_FUSION_RE.match(nxt_text)
+        if not m_cur or not m_nxt:
+            continue
+        parts = m_cur.group("num").split(".")
+        if len(parts[-1]) < 3:
+            continue
+        nxt_parts = m_nxt.group("num").split(".")
+        if len(nxt_parts) < 3:
+            continue
+        if parts[:-1] != nxt_parts[:-2]:
+            continue
+        parent = ".".join(nxt_parts[:-1])
+        flat_cur = "".join(parts)
+        flat_parent = "".join(parent.split("."))
+        if not flat_cur.startswith(flat_parent):
+            continue
+        if len(flat_cur) - len(flat_parent) != 2:
+            continue
+        new_text = parent + m_cur.group("rest")
+        if new_text == text:
+            continue
+        cur["text"] = new_text
+        notes = str(cur.get("notes") or "")
+        cur["notes"] = (notes + ";heading_number_fusion").strip(";")
+        fixed += 1
+    return fixed
+
+
 def main() -> int:
     for stream in (sys.stdout, sys.stderr):
         try:
@@ -2934,6 +2977,7 @@ def main() -> int:
     )
     stats["headings_rechecked"] = headings_checked
     stats["headings_corrected"] = headings_corrected
+    stats["headings_renumbered"] = _fix_heading_number_fusion(blocks)
     figure_dir = out_dir / "images"
     figure_index = 0
     for block in blocks:
