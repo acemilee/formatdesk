@@ -2726,6 +2726,27 @@ def assemble(
     return "", blocks, stats
 
 
+def _drop_cover_art(blocks: list[dict], stats: dict) -> list[dict]:
+    """无正文的封面/衬页上，无题装饰图不输出（p1 封面的 `![]()` 插图）。"""
+    has_body = any(
+        b.get("type") in {"text", "paragraph_title"}
+        and b.get("band") not in {"header", "number", "footer"}
+        and len(re.sub(r"\s+", "", str(b.get("text") or ""))) >= 4
+        for b in blocks
+    )
+    if has_body:
+        return blocks
+    kept = []
+    for b in blocks:
+        if b.get("type") == "figure" and not str(b.get("caption") or "").strip():
+            images = b.get("images") or []
+            if images and not any(str(img.get("caption") or "").strip() for img in images):
+                stats["cover_art_skipped"] = stats.get("cover_art_skipped", 0) + 1
+                continue
+        kept.append(b)
+    return kept
+
+
 def build_markdown(page: int, blocks: list[dict], stats: dict, meta: dict) -> str:
     """只输出 PDF 页面的正文内容；引擎/耗时/生成时间等元信息写入 blocks.jsonl 与日志，不进 markdown。"""
     del page, stats, meta  # 元信息不写入正文
@@ -3142,6 +3163,7 @@ def main() -> int:
         "sr": args.sr,
         "inline_model": "pix2text-mfd-1.5" if inline_info.get("added") else "",
     }
+    blocks = _drop_cover_art(blocks, stats)
     markdown = build_markdown(args.page, blocks, stats, meta)
     md_path = out_dir / f"page-{args.page:04d}.md"
     md_path.write_text(markdown, encoding="utf-8", newline="\n")
