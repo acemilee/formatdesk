@@ -10,18 +10,20 @@ v0.1.5 基于 `v0.1.4` 的本地迭代线，不引入上游新功能，重点是
 
 | 产物 | 大小 | SHA-256 |
 | --- | --- | --- |
-| `FormatDesk.exe`（v0.1.5，2026-12-09 GUI 修正） | 13,224,521 B | `04EA7663E84172FC59EEFF1E4734F72237D3D0E58C1525AC912A8F6D097C3C8D` |
+| `FormatDesk-0.1.5-setup.exe`（自包含安装包：应用 + `_internal` + 精修 OCR 工作区） | 1,320,446,764 B | `F89480BFE7369AE29890884816A1CA8F028A0AB8DB0BF42E918569800DD66969` |
 
-发布目录：`F:\formatdesk\releases\v0.1.5\`（仅 `FormatDesk.exe` + 本说明）。GitHub Release 只上传 exe，不提供便携 zip 与校验文件。
+发布目录：`F:\formatdesk\releases\v0.1.5\`（仅 setup.exe + 本说明）。GitHub Release 只上传该 setup.exe，不再提供裸 exe、便携 zip 或校验文件。
 
-构建：`E:\python313\python.exe -m PyInstaller --noconfirm --clean --distpath build\package\v0.1.5\dist --workpath build\package\v0.1.5\build packaging\formatdesk.spec`。
-安装包：构建机未安装 NSIS，本次不产出 `setup.exe`；如需安装器，用 `packaging\formatdesk.nsi` 在装有 NSIS 的机器上执行 `makensis`。
+构建（两段）：
+1. 应用：`E:\python313\python.exe -m PyInstaller --noconfirm --clean --distpath build\package\v0.1.5\dist --workpath build\package\v0.1.5\build packaging\formatdesk.spec`（需 `PYTHONPATH` 指向 `.venv\Lib\site-packages`）。
+2. 载荷：把 `build\package\v0.1.5\dist\FormatDesk\*` 与 `%LOCALAPPDATA%\FormatDesk\ocr-support` 放入同一 staging，用 7-Zip 压成 `payload.7z`。
+3. 安装器：`makensis /V2 packaging\formatdesk-setup-full.nsi`（脚本内嵌 `payload.7z` + `7z.exe`/`7z.dll`，安装时解压后自删）。
 
 ## 二、安装与运行
 
-1. 直接运行 `F:\formatdesk\FormatDesk.exe`；程序依赖同目录 `_internal/`（约 520 MB），该运行时目录不随 Release 分发，新机器需自行从已有安装或构建产物获取后替换 exe。
-2. 精修档需要本机 OCR 工作区 `%LOCALAPPDATA%\FormatDesk\ocr-support`（脚本、环境与模型约 2.3 GB），程序自动查找；速读档无需该工作区。
-3. 五条转换路线不变：R1 EPUB→MD、R2 MD→PDF、R3 EPUB→PDF、R4 PDF→MD、R5 Word→MD；R4 支持页码（`15-25`、`3,5,7-9`、`1-`、`-25`）与速读/精修两档。
+1. 双击 `FormatDesk-0.1.5-setup.exe`，默认安装到 `%LOCALAPPDATA%\Programs\FormatDesk`，安装完成可直接启动；卸载用安装目录下 `Uninstall.exe`。
+2. 安装包已内置 `_internal/` 与 `ocr-support/`（脚本、环境、模型约 2.3 GB）：安装后 R4 速读与精修均不再依赖任何外部工作区，程序优先使用 exe 同目录的 `ocr-support`。
+3. 五条转换路线不变：R1 EPUB→MD、R2 MD→PDF、R3 EPUB→PDF、R4 PDF→MD、R5 Word→MD；R4 支持页码（`15-25`、`3,5,7-9`、`1-`、`-25`）与速读/精修两档。R1/R4 完全自带；R3 调用系统 Edge，R2/R5 调用系统 Pandoc/XeLaTeX（安装包未内置，需自备）。
 
 ## 三、相对 v0.1.4 的主要变化
 
