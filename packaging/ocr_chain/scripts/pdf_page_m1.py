@@ -1564,6 +1564,9 @@ _HEADER_KEYWORD_RE = re.compile(
     r"范围|电平|带宽|参数|项目|类型|名称|指标|条件|说明|备注|情况|频段|功率|误差|序号|单位|数值|方向性|频带"
 )
 
+# 结尾类小标题：排版模型常把它们识别成 text，需要按整块文本提升为节标题。
+_SECTION_ENDING_RE = re.compile(r"^(结论|小结|总结|摘要|结束语|致谢|参考文献)$")
+
 
 def _is_value_cell(text: str) -> bool:
     """单元格是否像一个纯数值（不含汉字、含数字），用于判断续表页的表头。"""
@@ -2586,6 +2589,21 @@ def assemble(
 
     stats["inline_formulas_raw_aligned"] = align_stats.get("aligned", 0)
     stats["inline_formulas_raw_failed"] = align_stats.get("failed", 0)
+
+    # 结尾类小标题（结论/小结/总结/摘要/结束语/致谢/参考文献）：排版模型常把这类
+    # 左对齐独立短行识别成 text，这里按“整块文本完全等于该词”提升为节标题。
+    for block in blocks:
+        if block.get("type") != "paragraph":
+            continue
+        compact = re.sub(r"\s+", "", str(block.get("text") or ""))
+        if not _SECTION_ENDING_RE.match(compact):
+            continue
+        block["type"] = "section_heading"
+        block["label"] = "paragraph_title"
+        block["text"] = compact
+        block["engine"] = f"{block.get('engine') or 'rapidocr'}+ending-heading"
+        stats["section_endings_promoted"] = stats.get("section_endings_promoted", 0) + 1
+
     blocks.sort(key=lambda block: (round(_center(_box_of(block))[1] / 10.0), _center(_box_of(block))[0]))
     return "", blocks, stats
 
