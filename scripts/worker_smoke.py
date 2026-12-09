@@ -26,7 +26,25 @@ def main() -> int:
     parser.add_argument("--out", required=True)
     parser.add_argument("--mode", default="精修")
     parser.add_argument("--format", default="md")
+    parser.add_argument(
+        "--model-dir",
+        default="",
+        help="OCR 模型目录；缺省时自动找 exe 旁的 _internal/rapidocr/models",
+    )
     args = parser.parse_args()
+
+    model_dir = args.model_dir or os.environ.get("FORMATDESK_OCR_MODEL_DIR", "")
+    if not model_dir:
+        bundled = Path(args.exe).resolve().parent / "_internal" / "rapidocr" / "models"
+        if bundled.is_dir():
+            model_dir = str(bundled)
+
+    mode = {
+        "refine": "精修",
+        "fast": "速读",
+        "精修": "精修",
+        "速读": "速读",
+    }.get(args.mode, args.mode)
 
     stage = Path(args.out).resolve()
     if stage.exists():
@@ -47,12 +65,12 @@ def main() -> int:
         "toc": False,
         "page_size": "A4",
         "page_range": [[args.page, args.page]],
-        "ocr_mode": args.mode,
+        "ocr_mode": mode,
         "tools": {
             "pandoc": "",
             "xelatex": "",
             "edge": "",
-            "ocr_model_dir": "",
+            "ocr_model_dir": model_dir,
             "ocr_workspace": workspace,
         },
     }

@@ -30,7 +30,7 @@ def parse_rounds(text: str) -> list[dict]:
     seen: set[int] = set()
     for line in text.splitlines():
         m = ROUND_RE.search(line)
-        if not m or ("抽样页" not in line and "随机抽样" not in line):
+        if not m or ("抽样" not in line and "随机抽样" not in line):
             continue
         round_no = int(m.group(1))
         if round_no in seen:
