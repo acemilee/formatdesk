@@ -226,8 +226,13 @@ class MainWindow(QMainWindow):
         self.page_range = QLineEdit()
         self.page_range.setObjectName("pageRangeEdit")
         self.page_range.setAccessibleName("页码范围")
-        self.page_range.setPlaceholderText("15-25")
-        self.page_range.setToolTip("只转换选中的页，留空为全书")
+        # 列出完整语法：单页、多页、区间、开放区间；入框即可照抄。
+        self.page_range.setPlaceholderText("15-25、3,5,7-9、1-、-25")
+        self.page_range.setClearButtonEnabled(True)
+        self.page_range.setToolTip(
+            "页码范围格式：15-25（区间）、3,5,7-9（单页与区间混用）、"
+            "1-（从第 1 页到末页）、-25（从首页到第 25 页）；留空为全书。"
+        )
         self.page_range.editingFinished.connect(self.change_options)
         detail.addWidget(self.page_range)
         self.ocr_mode_label = label("识别档位", "muted")
@@ -372,15 +377,30 @@ class MainWindow(QMainWindow):
         row = self.selected_row()
         if not row:
             return
+        previous_range = row.page_range
+        previous_mode = row.ocr_mode
         row.page_size = self.page_size.currentData()
         row.toc = self.toc.isChecked()
         row.page_range = self.page_range.text().strip()
         row.page_ranges = None
         if row.route == "R4":
             row.ocr_mode = self.ocr_mode.currentText()
+        changed = row.page_range != previous_range or (
+            row.route == "R4" and row.ocr_mode != previous_mode
+        )
+        # 已转换/失败/取消的行：改了页码或档位就放回待转换，原文件保留，
+        # 可以直接再次转换同一 PDF 的另一页，不必重新导入。
+        if row.route == "R4" and changed and row.status in (
+            "已完成", "完成，有警告", "失败", "已取消"
+        ):
+            row.status = "待转换"
+            row.message = ""
+            row.error_kind = None
+            row.final = None
+            row.final_relative = None
         if row.status in ("待转换", "待就绪"):
             self.check_ready(row)
-            self.refresh()
+        self.refresh()
 
     def refresh(self):
         old = self.table.currentRow()
@@ -421,8 +441,16 @@ class MainWindow(QMainWindow):
         self.target.blockSignals(True)
         self.target.setCurrentIndex(self.target.findData(row.route if row else ""))
         self.target.blockSignals(False)
-        editable = bool(row and row.status in ("待选格式", "待转换", "待就绪"))
         is_epub = bool(row and row.source.suffix.lower() == ".epub")
+        is_r4 = bool(row and row.route == "R4")
+        rerun_statuses = ("已完成", "完成，有警告", "失败", "已取消")
+        editable = bool(
+            row
+            and (
+                row.status in ("待选格式", "待转换", "待就绪")
+                or (is_r4 and row.status in rerun_statuses)
+            )
+        )
         self.target.setVisible(is_epub)
         self.format_label.setVisible(is_epub)
         self.target.setEnabled(editable and is_epub)
@@ -436,7 +464,6 @@ class MainWindow(QMainWindow):
         self.toc.setVisible(bool(row and row.route == "R2"))
         self.page_size.setEnabled(editable)
         self.toc.setEnabled(editable)
-        is_r4 = bool(row and row.route == "R4")
         self.page_range.blockSignals(True)
         self.page_range.setText(row.page_range if row else "")
         self.page_range.blockSignals(False)

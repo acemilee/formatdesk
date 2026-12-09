@@ -10,8 +10,8 @@ v0.1.5 基于 `v0.1.4` 的本地迭代线，不引入上游新功能，重点是
 
 | 产物 | 大小 | SHA-256 |
 | --- | --- | --- |
-| `FormatDesk.exe`（v0.1.5，便携版） | 13,224,031 B | `9C7F8C4661F117EBBEEA791837B53B67AC73B19866030D1788AA0503DABF411B` |
-| `FormatDesk-0.1.5-portable.zip`（含 `FormatDesk.exe` + `_internal/`） | 243,742,177 B | `8A9A5C4039BB01181ECBA968108B0F1000415E6E059AEBF0AF9C2688DD5F6C02` |
+| `FormatDesk.exe`（v0.1.5，便携版，2026-12-09 GUI 修正） | 13,224,521 B | `04EA7663E84172FC59EEFF1E4734F72237D3D0E58C1525AC912A8F6D097C3C8D` |
+| `FormatDesk-0.1.5-portable.zip`（含 `FormatDesk.exe` + `_internal/`） | 248,241,563 B | `066A178A02C3C7090C4F6974F4E77CD2CE4B1E54E8352A8569C247E9E10E439E` |
 
 发布目录：`F:\formatdesk\releases\v0.1.5\`（便携 zip + 本说明 + SHA256SUMS.txt）。
 
@@ -62,3 +62,10 @@ v0.1.5 基于 `v0.1.4` 的本地迭代线，不引入上游新功能，重点是
 
 - 安装 exe 回退：`Copy-Item F:\formatdesk\backups\exe\FormatDesk.exe.prev-0.1.4-150261E7 F:\formatdesk\FormatDesk.exe -Force`
 - 源码回退：`git checkout v0.1.4`（本地补丁历史见 `docs/HANDOFF.md` 与 `packaging/upstream_local_patches.json`）。
+
+## 七、v0.1.5 GUI 修正（2026-12-09）
+
+- 页码输入框展示完整语法：`15-25、3,5,7-9、1-、-25`（留空=全书），并加清空按钮与完整提示。
+- 保留已导入 PDF 再次转换：已完成/完成，有警告/失败/已取消的 R4 任务，在修改页码范围或识别档位后自动回到“待转换”，无需重新导入；旧结果路径清空，重新生成覆盖同名产物。
+- 验证：源码级 headless 断言通过；E2E p10 速读→完成、改 p12→待转换；安装版 --worker 烟测 p25 exit0 5.0s；随机抽样 4 页（14/35/110/153）正常。
+- 产物：exe 13,224,521 B `04EA7663E84172FC59EEFF1E4734F72237D3D0E58C1525AC912A8F6D097C3C8D`；portable zip 248,241,563 B `066A178A02C3C7090C4F6974F4E77CD2CE4B1E54E8352A8569C247E9E10E439E`。
