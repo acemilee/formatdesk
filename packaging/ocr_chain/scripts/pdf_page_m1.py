@@ -1955,6 +1955,7 @@ def assemble(
                 break
 
     consumed_titles: set[str] = set()
+    main_title_re = re.compile(r"^(图|表|Fig\.?|Figure)\s*[0-9]")
     figure_pairs: list[dict] = []
     main_title_re = re.compile(r"^(图|表|Fig\.?|Figure)\s*[0-9]")
     for region in regions:
@@ -2051,7 +2052,7 @@ def assemble(
             for text in (image_captions or {}).values()
         ):
             caption = ""
-        figure_pairs.append({"images": images, "caption": caption, "image_captions": image_captions})
+        figure_pairs.append({"images": images, "caption": caption, "image_captions": image_captions, "caption_boxes": caption_boxes})
 
     # 单个宽图区里并排多张子图、每张各带主图题时，按图题 x 中心切分图区，逐图挂题输出。
     split_pairs: list[dict] = []
@@ -2564,21 +2565,37 @@ def assemble(
                 stats["figures_decorative_skipped"] = stats.get("figures_decorative_skipped", 0) + 1
                 continue
         stats["figures"] += 1
+        entry_images: list[dict] = []
+        caption_boxes = pair.get("caption_boxes") or {}
+        for item in images:
+            entry_box = item.get("box")
+            caption_box = caption_boxes.get(str(item.get("region_id") or ""))
+            if (
+                isinstance(entry_box, (list, tuple)) and len(entry_box) == 4
+                and isinstance(caption_box, (list, tuple)) and len(caption_box) == 4
+            ):
+                entry_x1, entry_y1, entry_x2, entry_y2 = (float(value) for value in entry_box)
+                caption_top = float(caption_box[1])
+                # 子图题被版面并入图片块时（p39 图 1.17 的“（b） 结构图”落在 image
+                # 范围内），裁图会把题字切进图片；这里把下沿收窄到题块上沿，题文本
+                # 仍由子图题单独输出。配对逻辑不受影响（只在输出/裁图时收窄）。
+                if entry_y1 + 20.0 < caption_top < entry_y2 - 2.0:
+                    entry_box = [entry_x1, entry_y1, entry_x2, caption_top - 2.0]
+            entry_images.append(
+                {
+                    "region_id": item.get("region_id"),
+                    "box": entry_box,
+                    "path": "",
+                    "caption": (pair.get("image_captions") or {}).get(str(item.get("region_id") or ""), ""),
+                }
+            )
         blocks.append(
             {
                 "region_id": images[0].get("region_id"),
                 "label": "figure",
                 "type": "figure",
                 "box": images[0].get("box"),
-                "images": [
-                    {
-                        "region_id": item.get("region_id"),
-                        "box": item.get("box"),
-                        "path": "",
-                        "caption": (pair.get("image_captions") or {}).get(str(item.get("region_id") or ""), ""),
-                    }
-                    for item in images
-                ],
+                "images": entry_images,
                 "caption": pair["caption"],
                 "image": "",
                 "engine": "pdf-render",
