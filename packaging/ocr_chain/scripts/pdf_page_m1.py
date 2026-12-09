@@ -1560,6 +1560,65 @@ def _table_markdown(rows: list[list[str]]) -> str:
     return "\n".join(lines)
 
 
+_HEADER_KEYWORD_RE = re.compile(
+    r"范围|电平|带宽|参数|项目|类型|名称|指标|条件|说明|备注|情况|频段|功率|误差|序号|单位|数值|方向性|频带"
+)
+
+
+def _is_value_cell(text: str) -> bool:
+    """单元格是否像一个纯数值（不含汉字、含数字），用于判断续表页的表头。"""
+    text = str(text or "").strip()
+    if not text or re.search(r"[\u4e00-\u9fff]", text):
+        return False
+    return re.search(r"\d", text) is not None
+
+
+def _looks_like_headerless_continuation(
+    grid: list[list[str]], item: dict, items: list[dict]
+) -> bool:
+    """跨页续表且本页没印表头：表格是页首首块、首行是数据行。
+
+    例：p215 页首直接是 4 行数据，首行「与 DCS1800 共址 / 1710~1785 MHz /
+    -98dBm / 100kHz」会被 markdown 当成表头。p228 这类带「续表」标签并重印
+    表头的页面，首个内容块是标签文本或首行是表头关键词，不会命中。
+    """
+    if len(grid) < 2:
+        return False
+    cols = max((len(row) for row in grid), default=0)
+    if cols < 2:
+        return False
+    box = list(item.get("box") or [])
+    if len(box) != 4:
+        return False
+    # 页面上第一个实质内容块（前面只允许页眉/页码/页脚）。
+    skip_labels = {"header", "number", "footer", "footnote"}
+    first_content = None
+    for other in items:
+        if str(other.get("label") or "") in skip_labels:
+            continue
+        first_content = other
+        break
+    if first_content is not item:
+        return False
+    page_bottom = max(
+        (float(_box_of(it)[3]) for it in items if len(_box_of(it)) == 4),
+        default=0.0,
+    )
+    if page_bottom <= 0 or float(box[1]) / page_bottom > 0.16:
+        return False
+    cells = [str(c).strip() for c in grid[0]]
+    non_empty = [c for c in cells if c]
+    if len(non_empty) < 2:
+        return False
+    if any(_HEADER_KEYWORD_RE.search(c) for c in non_empty):
+        return False
+    value_cells = [c for c in non_empty if _is_value_cell(c)]
+    if len(value_cells) / len(non_empty) < 0.5:
+        return False
+    # 至少一个带单位字母/符号的值，避免把纯数字表误当续表。
+    return any(re.search(r"[A-Za-z%Ω℃]", c) for c in value_cells)
+
+
 def _table_point(
     px: float,
     py: float,
@@ -2462,6 +2521,10 @@ def assemble(
         )
         if math_cells:
             stats["table_math_cells"] = stats.get("table_math_cells", 0) + math_cells
+        headerless = _looks_like_headerless_continuation(grid, item, items)
+        if headerless and grid:
+            grid.insert(0, [""] * max(len(row) for row in grid))
+            stats["headerless_tables"] = stats.get("headerless_tables", 0) + 1
         blocks.append(
             {
                 "region_id": region_id,
@@ -2473,7 +2536,9 @@ def assemble(
                 "cols": result.get("cols") or 0,
                 "grid": grid,
                 "cells": result.get("cells") or [],
-                "markdown": _table_markdown(grid) if math_cells else (result.get("markdown") or ""),
+                "markdown": _table_markdown(grid)
+                if (math_cells or headerless)
+                else (result.get("markdown") or ""),
                 "html": result.get("html") or "",
                 "skew_angle": result.get("skew_angle") or 0.0,
                 "ok": ok,
