@@ -8,14 +8,14 @@
   ],
   "baseline_avg": 41.6,
   "recent_rounds": [
-    54,
     55,
     56,
     57,
-    58
+    58,
+    59
   ],
-  "recent_avg": 44.3,
-  "recent_vs_baseline": 1.06,
+  "recent_avg": 47.2,
+  "recent_vs_baseline": 1.13,
   "expensive_rounds": [
     21,
     22,
@@ -1286,6 +1286,31 @@
       "median": 59.5,
       "max": 92.7,
       "vs_baseline": 1.29,
+      "flag": "ok"
+    },
+    {
+      "round": 59,
+      "seed": 20270142,
+      "pages": [
+        10,
+        31,
+        48,
+        60,
+        123,
+        188
+      ],
+      "seconds": [
+        31.1,
+        45.9,
+        26.1,
+        49.6,
+        91.2,
+        61.0
+      ],
+      "avg": 50.8,
+      "median": 47.8,
+      "max": 91.2,
+      "vs_baseline": 1.22,
       "flag": "ok"
     }
   ]

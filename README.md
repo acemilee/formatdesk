@@ -12,7 +12,7 @@ Windows 桌面文档转换工具，统一处理五条路线：
 
 ## 当前版本
 
-`v0.1.4` 是表格倾斜校正基线：在 `v0.1.3` 精修 OCR 发行版基础上，修复扫描页小角度倾斜导致的整表漏失（第 17 页表 1.1、第 25 页表 1.4 已恢复），并回归第 24 页表头下标回填。公式质量仍沿用候选验收（整书 33 页 51 式，端到端正确 16 条=31.4%，未达 95% 门槛），因此仍是候选版、不是质量通过版；当前状态与哈希见 [docs/HANDOFF.md](docs/HANDOFF.md)。
+`v0.1.5` 是 `v0.1.4` 之后的本地迭代发行版：在保持五条转换路线不变的前提下，针对 PDF→Markdown（R4 精修）的表格、公式、图题与标题识别完成多轮真实样书抽样修复（表内公式回填、无编号公式兜底、多子图归组与子图题保真、行内公式位置对齐、跨页续表与多行合并表头等），并补齐随机抽样、耗时台账与冻结烟测工具。随机抽样第 57–59 轮连续三轮无新增明显问题；剩余问题集中在模型级识别与复杂表格表达（D4，见 HANDOFF 已知限制）。发行说明与校验值见 [docs/RELEASE-v0.1.5.md](docs/RELEASE-v0.1.5.md)。
 
 详细状态、已知限制和下一轮计划见 [docs/HANDOFF.md](docs/HANDOFF.md)、[docs/验收记录.md](docs/验收记录.md) 和 [docs/v0.1.2-公式逐式验收.md](docs/v0.1.2-公式逐式验收.md)。
 
@@ -20,7 +20,7 @@ Windows 桌面文档转换工具，统一处理五条路线：
 
 ## 安装版
 
-从 [Releases](https://github.com/acemilee/formatdesk/releases) 下载 `FormatDesk-0.1.4-setup.exe`（约 125 MiB，安装后约 390 MB），双击安装。安装程序按当前用户安装，不需要管理员权限。安装包不内置 Paddle 公式模型；精修档使用本机 OCR 工作区（脚本、环境与模型约 2.3 GB，自动查找 `%LOCALAPPDATA%\FormatDesk\ocr-support`），详见 [docs/HANDOFF.md](docs/HANDOFF.md#复验入口)。
+`v0.1.5` 提供便携版压缩包 `FormatDesk-0.1.5-portable.zip`（解压后运行 `FormatDesk.exe`；含 `_internal/`，约 520 MB；校验值见 [docs/RELEASE-v0.1.5.md](docs/RELEASE-v0.1.5.md)）。构建机未安装 NSIS，本次未产出 `setup.exe`；如需安装器，可用 `packaging/formatdesk.nsi` 在装有 NSIS 的机器上打包。便携版不内置 Paddle 公式模型；精修档使用本机 OCR 工作区（脚本、环境与模型约 2.3 GB，自动查找 `%LOCALAPPDATA%\FormatDesk\ocr-support`），详见 [docs/HANDOFF.md](docs/HANDOFF.md#复验入口)。
 
 ## 从源码运行
 
