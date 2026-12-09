@@ -1507,9 +1507,19 @@ def _normalize_caption(text: str) -> str:
     return f"{kind} {number} {rest.strip()}".strip()
 
 
+_CONTINUATION_LABEL_RE = re.compile(r"^(?:纯|续|続|继)\s*表$")
+
+
+def _normalize_continuation_label(text: str) -> str:
+    """“续表”标签的 OCR 变体（如“纯表”）归一，避免续表标签语义错位。"""
+    compact = re.sub(r"\s+", "", str(text or ""))
+    if _CONTINUATION_LABEL_RE.fullmatch(compact):
+        return "续表"
+    return text
+
+
 def _md_cell(text: str) -> str:
     return str(text).replace("|", "\\|")
-
 
 _HEADER_MATH_CELL_RE = re.compile(
     r"^(?P<prefix>.*?)(?P<base>[A-Za-z])[\s·/／、-]*(?P<sub>[A-Za-z]{1,3})(?P<suffix>\s*[（(][^）)]*[）)])?$"
@@ -2220,6 +2230,8 @@ def assemble(
                 stats["inline_formulas_with_latex"] += 1
             row_texts.append(_join_pieces(pieces))
         text = _join_lines(row_texts)
+        if text:
+            text = _normalize_continuation_label(text)
         if not text:
             continue
         score = round(sum(row["score"] for row in lines) / len(lines), 4) if lines else 0.0
