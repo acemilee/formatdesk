@@ -1101,6 +1101,52 @@ def _is_subsequence(short: str, long: str) -> bool:
     return all(char in iterator for char in short)
 
 
+# 子图题被布局模型漏检时（如 p179 图 9.4 的“（b）测量结果”），布局里没有
+# 对应块，但整页未涂白 OCR 行里仍有这条文字；按几何关系挂回图片。
+_SUB_CAPTION_LINE_RE = re.compile(r"^[（(]\s*[a-zA-Z]\s*[）)]")
+
+
+def _attach_raw_subcaptions(blocks: list[dict], raw_text_result: dict | None) -> int:
+    """用整页未涂白 OCR 行补齐被布局漏检的子图题，返回补上的数量。"""
+    if not raw_text_result:
+        return 0
+    lines: list[tuple[tuple[float, float, float, float], str]] = []
+    for item in raw_text_result.get("items") or []:
+        text = str(item.get("text") or "").strip()
+        box = _line_box(item)
+        if not text or box is None or len(text) > 40:
+            continue
+        if _SUB_CAPTION_LINE_RE.match(text):
+            lines.append((box, text))
+    if not lines:
+        return 0
+    attached = 0
+    for block in blocks:
+        if block.get("type") != "figure":
+            continue
+        for entry in block.get("images") or []:
+            if entry.get("caption"):
+                continue
+            ibox = tuple(entry.get("box") or ())
+            if len(ibox) != 4:
+                continue
+            best: tuple[float, str] | None = None
+            for rbox, rtext in lines:
+                cy = _center(rbox)[1]
+                if not (ibox[3] - 8 <= cy <= ibox[3] + 70):
+                    continue
+                overlap = min(ibox[2], rbox[2]) - max(ibox[0], rbox[0])
+                if overlap < 0.4 * max(1.0, min(ibox[2] - ibox[0], rbox[2] - rbox[0])):
+                    continue
+                gap = abs(cy - ibox[3])
+                if best is None or gap < best[0]:
+                    best = (gap, rtext)
+            if best is not None:
+                entry["caption"] = best[1]
+                attached += 1
+    return attached
+
+
 # 标题可疑模式：章号丢失（“第章”），或编号后多出一个粘在中文前的拉丁字母
 # （p101 “5.2 H环流器及隔离器…”）。命中时对标题块局部重新 OCR。
 _SUSPECT_TITLE_RE = re.compile(
@@ -2774,6 +2820,7 @@ def main() -> int:
     _, blocks, stats = assemble(
         layout, text_result, formulas, number_texts, table_results, raw_text_result
     )
+    stats["raw_subcaptions"] = _attach_raw_subcaptions(blocks, raw_text_result)
     headings_checked, headings_corrected = _recheck_suspect_headings(
         blocks, page_png, work_dir
     )
